@@ -875,6 +875,22 @@ class Engine:
             pass
         return accepted
 
+    def _note_unverified_ledger(self, unresolved, recalc, recalc_broker_qty, symbol, order_no, action):
+        """A skipped rebuild with no broker reading leaves the cycle unchecked:
+        report it, so the sync is not marked verified and retries. With a
+        reading, the holding check and alignment after the loop cover it (and a
+        cycle whose ledger is known short, like SOXL #2, stays quiet)."""
+        if (recalc or {}).get("reason") != "ledger_qty_mismatch" or recalc_broker_qty is not None:
+            return
+        unresolved.append({
+            "symbol": symbol,
+            "order_no": order_no,
+            "action": action,
+            "reason": "ledger_unverified_without_broker_holding",
+            "ledger_qty": recalc.get("ledger_qty"),
+            "local_cycle_qty": recalc.get("total_qty"),
+        })
+
     def _recalculate_cycle_from_trades(self, cycle_id, accepted_qtys=None):
         """Rebuild a cycle's totals and the rows' running columns from its ledger.
 
@@ -3787,13 +3803,19 @@ class Engine:
         }
 
     def _broker_holdings_by_symbol(self, kis_api, symbols):
+        return self._read_broker_holdings(kis_api, symbols)[0]
+
+    def _read_broker_holdings(self, kis_api, symbols):
+        """(holdings by symbol, read ok). get_balance raises on an incomplete
+        read and leaves out symbols with no shares, so after a successful read
+        a missing symbol is held at 0; after a failed one it is unknown."""
         symbol_set = {str(symbol or "").upper().strip() for symbol in (symbols or []) if str(symbol or "").strip()}
         if not symbol_set:
-            return {}
+            return {}, False
         try:
             balance = kis_api.get_balance() or {}
         except Exception:
-            return {}
+            return {}, False
         holdings_by_symbol = {}
         for holding in (balance.get("holdings", []) or []):
             symbol = str((holding or {}).get("symbol", "") or "").upper().strip()
@@ -3806,7 +3828,7 @@ class Engine:
             item = dict(holding or {})
             item["qty"] = qty
             holdings_by_symbol[symbol] = item
-        return holdings_by_symbol
+        return holdings_by_symbol, True
 
     def _align_cycle_snapshot_to_broker_holdings(self, broker_holdings, symbols):
         """Align cycle position snapshot to broker balance without fabricating trade rows."""
@@ -4016,8 +4038,13 @@ class Engine:
                       and len(str(row.get("order_date", "")).replace("-", "")) >= 8]
 
         raw_order_count = len(orders)
-        broker_holdings = self._broker_holdings_by_symbol(kis_api, symbols)
+        broker_holdings, broker_read_ok = self._read_broker_holdings(kis_api, symbols)
         broker_holding_qty = {symbol: int((holding or {}).get("qty", 0) or 0) for symbol, holding in broker_holdings.items()}
+        # Ledger check only: after a successful read a symbol the broker no
+        # longer lists is held at 0, so a fully sold, complete ledger still
+        # closes its cycle. Without a reading the broker side is unknown (None).
+        recalc_broker_qty = ({str(s or "").upper().strip(): broker_holding_qty.get(str(s or "").upper().strip(), 0)
+                              for s in symbols} if broker_read_ok else None)
         eligible_order_count = 0
         already_synced_count = 0
         corrected_count = 0
@@ -4103,7 +4130,8 @@ class Engine:
                     corrected_cycle_id = existing_trade.get("cycle_id", "")
                     recalc = self._recalculate_cycle_from_trades(
                         corrected_cycle_id,
-                        accepted_qtys=self._recalc_accepted_qtys(symbol, corrected_cycle_id, broker_holding_qty, qty_delta))
+                        accepted_qtys=self._recalc_accepted_qtys(symbol, corrected_cycle_id, recalc_broker_qty, qty_delta))
+                    self._note_unverified_ledger(unresolved, recalc, recalc_broker_qty, symbol, order_no, action)
                     corrected_count += 1
                     self._log_event(symbol, existing_trade.get("cycle_id", ""), "EXTERNAL_TRADE_CORRECTED",
                                     action=action,
@@ -4188,7 +4216,8 @@ class Engine:
                     except Exception:
                         pass
                 recalc = self._recalculate_cycle_from_trades(
-                    cycle["id"], accepted_qtys=self._recalc_accepted_qtys(symbol, cycle["id"], broker_holding_qty))
+                    cycle["id"], accepted_qtys=self._recalc_accepted_qtys(symbol, cycle["id"], recalc_broker_qty))
+                self._note_unverified_ledger(unresolved, recalc, recalc_broker_qty, symbol, order_no, action)
                 synced.append({
                     "symbol": symbol,
                     "action": action,
