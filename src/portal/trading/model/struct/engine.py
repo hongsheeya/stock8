@@ -834,7 +834,58 @@ class Engine:
 
         return {"deleted": True, "cycle_id": cycle_id, "recalculated": False}
 
-    def _recalculate_cycle_from_trades(self, cycle_id):
+    def _ledger_signed_qty(self, row):
+        """A cycle_trade row's effect on the ledger total, by the same rules as
+        _recalculate_cycle_from_trades: +qty BUY, -qty SELL, 0 if it does not count."""
+        row = row or {}
+        if self._is_synthetic_external_trade(row):
+            return 0
+        status = str(row.get("status", "") or "").upper()
+        if status and status != ORDER_FILLED:
+            return 0
+        try:
+            qty = int(float(row.get("filled_qty", 0) or 0))
+        except Exception:
+            qty = 0
+        action = str(row.get("action", "") or "").upper()
+        return qty if action == ACTION_BUY else -qty if action == ACTION_SELL else 0
+
+    def _recalc_accepted_qtys(self, symbol, cycle_id, broker_holding_qty, qty_delta=0):
+        """The holdings a complete ledger may add up to after the fill just recorded.
+
+        - "broker": this sync's broker holding (the snapshot alignment that
+          follows sets the cycle to it anyway);
+        - "cycle": the cycle's stored quantity, which execute_buy/execute_*sell
+          already moved by the fill (plus qty_delta for a row corrected in
+          place). It covers the earlier fills of a sync that brings several for
+          one symbol, where the ledger cannot match the final broker holding yet.
+        A value that cannot be read is None."""
+        symbol = str(symbol or "").upper().strip()
+        accepted = {"broker": None, "cycle": None}
+        if isinstance(broker_holding_qty, dict) and broker_holding_qty.get(symbol) is not None:
+            try:
+                accepted["broker"] = int(broker_holding_qty[symbol])
+            except Exception:
+                pass
+        try:
+            stored = (self._cycle_db().get(id=cycle_id) or {}).get("total_qty", None)
+            if stored is not None:
+                accepted["cycle"] = int(float(stored or 0)) + int(qty_delta or 0)
+        except Exception:
+            pass
+        return accepted
+
+    def _recalculate_cycle_from_trades(self, cycle_id, accepted_qtys=None):
+        """Rebuild a cycle's totals and the rows' running columns from its ledger.
+
+        accepted_qtys (from _recalc_accepted_qtys; None = no check): the ledger
+        must add up to one of its readable values, or the rebuild is skipped and
+        the cycle and rows are kept. 11-28 LIVE SOXL cycle #2 was created by an
+        external buy while 134 shares were already held; its rows summed to 15
+        shares (broker and cycle: 149), never went below zero (so the oversold
+        guard below stayed quiet), and the rebuild set the cycle to 15 shares and
+        rewrote the 11/23 and 11/27 sells at a ledger-only average (33.04):
+        +10.41% instead of the -51% FireGate and the fill event recorded."""
         cycle_id = str(cycle_id or "").strip()
         if not cycle_id:
             return {"recalculated": False, "reason": "cycle_id_missing"}
@@ -954,6 +1005,41 @@ class Engine:
                 "total_spent": round(float(cycle.get("total_spent", 0) or 0), 2),
                 "message": message,
             }
+
+        if accepted_qtys is not None and applied_rows > 0:
+            accepted = {}
+            for name, value in dict(accepted_qtys or {}).items():
+                try:
+                    accepted[name] = None if value is None else int(value)
+                except Exception:
+                    accepted[name] = None
+            readable = [value for value in accepted.values() if value is not None]
+            if total_qty not in readable:
+                broker_text = "확인 불가" if accepted.get("broker") is None else f"{accepted['broker']}주"
+                cycle_text = "확인 불가" if accepted.get("cycle") is None else f"{accepted['cycle']}주"
+                message = (f"사이클 원장 불완전: 원장 합계 {total_qty}주가 브로커 보유 {broker_text}, "
+                           f"사이클 보유 {cycle_text} 어느 쪽과도 달라 재계산을 건너뜁니다. "
+                           "기존 사이클 값과 거래 기록을 유지합니다. 사이클 시작 전 보유가 원장에 없을 수 있습니다")
+                # Once per cycle and day: every fill of such a cycle lands here
+                # (an infinite-buy day can bring eight LOC lines).
+                try:
+                    logged = self.__dict__.setdefault("_ledger_mismatch_logged", set())
+                    log_key = (cycle_id, str(self._now())[:10])
+                    if log_key not in logged:
+                        logged.add(log_key)
+                        self._log_event(cycle.get("symbol", ""), cycle_id, "CYCLE_LEDGER_INCOMPLETE", message=message)
+                except Exception:
+                    pass
+                return {
+                    "recalculated": False,
+                    "reason": "ledger_qty_mismatch",
+                    "cycle_id": cycle_id,
+                    "ledger_qty": total_qty,
+                    "accepted_qtys": accepted,
+                    "total_qty": int(float(cycle.get("total_qty", 0) or 0)),
+                    "total_spent": round(float(cycle.get("total_spent", 0) or 0), 2),
+                    "message": message,
+                }
 
         for row_id, update in row_updates:
             try:
@@ -3994,7 +4080,7 @@ class Engine:
                     filled_amount = filled_qty * filled_price
                     rates = self._get_commission_rates()
                     commission = self._calc_buy_commission(filled_amount, rates) if action == ACTION_BUY else self._calc_sell_commission(filled_amount, rates)
-                    trade_db.update({
+                    corrected_fields = {
                         "trade_date": trade_date,
                         "action": action,
                         "order_type": "EXTERNAL",
@@ -4009,8 +4095,15 @@ class Engine:
                         "source": str((order or {}).get("broker", "") or getattr(kis_api, "broker_name", "KIS") or "KIS").upper(),
                         "memo": (str((existing_trade or {}).get("memo", "") or "") + " | 브로커 3회 검증 기준으로 체결 수량/가격 보정").strip(" |"),
                         "created": self._external_order_created_at(order, trade_date),
-                    }, id=existing_trade["id"])
-                    recalc = self._recalculate_cycle_from_trades(existing_trade.get("cycle_id", ""))
+                    }
+                    trade_db.update(corrected_fields, id=existing_trade["id"])
+                    # The stored cycle was moved by the old row; the ledger now holds the new one.
+                    qty_delta = (self._ledger_signed_qty({**existing_trade, **corrected_fields})
+                                 - self._ledger_signed_qty(existing_trade))
+                    corrected_cycle_id = existing_trade.get("cycle_id", "")
+                    recalc = self._recalculate_cycle_from_trades(
+                        corrected_cycle_id,
+                        accepted_qtys=self._recalc_accepted_qtys(symbol, corrected_cycle_id, broker_holding_qty, qty_delta))
                     corrected_count += 1
                     self._log_event(symbol, existing_trade.get("cycle_id", ""), "EXTERNAL_TRADE_CORRECTED",
                                     action=action,
@@ -4094,7 +4187,8 @@ class Engine:
                         trade["created"] = order_created
                     except Exception:
                         pass
-                recalc = self._recalculate_cycle_from_trades(cycle["id"])
+                recalc = self._recalculate_cycle_from_trades(
+                    cycle["id"], accepted_qtys=self._recalc_accepted_qtys(symbol, cycle["id"], broker_holding_qty))
                 synced.append({
                     "symbol": symbol,
                     "action": action,

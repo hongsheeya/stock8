@@ -1751,6 +1751,9 @@ class InfiniteBuyLocScheduleRegressionTests(unittest.TestCase):
 					"broker": "KIS",
 				}
 			],
+			# 11-29: the broker's holding is what lets the 6-share ledger replace
+			# the cycle's 8 unledgered shares (no reading = no rebuild).
+			holdings=[{"symbol": "TQQQ", "qty": 6}],
 			watchlist_rows=[
 				{"id": "w1", "symbol": "SOXL", "exchange": "NASD", "is_active": True},
 				{"id": "w2", "symbol": "TQQQ", "exchange": "NASD", "is_active": True},
@@ -1826,7 +1829,11 @@ class InfiniteBuyLocScheduleRegressionTests(unittest.TestCase):
 		self.assertEqual(order_nos, {"OLD-DUP-1", "OLD-DUP-2", "NEW-A-1", "NEW-A-2", "NEW-B-1", "NEW-B-2"})
 		self.assertEqual(result["holding_mismatch_count"], 0)
 		self.assertEqual(result["unresolved"][0]["broker_qty"], 14)
-		self.assertEqual(result["unresolved"][0]["local_cycle_qty"], 9)
+		# 11-29: the 9-share ledger cannot explain the 8 shares the cycle already
+		# held nor the broker's 14, so the cycle is no longer rebuilt from it
+		# (8 + 9 = 17 stays until the alignment above sets 14).
+		self.assertEqual(result["unresolved"][0]["local_cycle_qty"], 17)
+		self.assertEqual([log["event_type"] for log in _logs].count("CYCLE_LEDGER_INCOMPLETE"), 1)
 
 	def test_external_cycle_sync_refuses_unstable_three_pass_history(self):
 		order = {
