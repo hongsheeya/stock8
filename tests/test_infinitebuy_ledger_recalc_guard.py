@@ -168,6 +168,50 @@ class ExternalSyncPassesTheGuardTests(unittest.TestCase):
         self.assertEqual(int(sell["total_qty_after"]), 149)
         self.assertEqual(float(rows["ord-s1"]["avg_buy_price"]), 84.8163)
         self.assertIn("CYCLE_LEDGER_INCOMPLETE", [log["event_type"] for log in logs])
+        # The broker was read, so the known-short ledger is not reported as unresolved.
+        self.assertFalse([u for u in result.get("unresolved", [])
+                          if u.get("reason") == "ledger_unverified_without_broker_holding"])
+
+    def _sync(self, cycle, rows, order, holdings, balance_error=False):
+        engine, kis, logs = base.InfiniteBuyLocScheduleRegressionTests._engine(
+            None, buying_power_info={}, order_history=[order], holdings=holdings,
+            watchlist_rows=[{"id": "w1", "symbol": "SOXL", "exchange": "AMEX", "is_active": True}],
+            cycle_rows=[cycle])
+        for row in rows:
+            engine._trade_db().insert(dict(row, created=datetime.datetime.strptime(row["created"], "%Y-%m-%d %H:%M:%S"),
+                                           broker_order_no=f"ord-{row['id']}"))
+        if balance_error:
+            def failing_balance(*_a, **_k):
+                raise RuntimeError("해외 잔고 조회 불완전")
+            kis.get_balance = failing_balance
+        return engine, engine.sync_external_cycle_trades(lookback_days=7, symbol_filter="SOXL"), logs
+
+    def test_full_sell_out_still_completes_the_cycle(self):
+        # Review case: complete ledger (BUY 10) but the cycle says 12 (a pull
+        # wrote holdingQty); the broker sells all 10 and no longer lists SOXL.
+        order = {"symbol": "SOXL", "status": "FILLED", "action": "SELL", "filled_qty": 10, "filled_price": 50.0,
+                 "order_price": 50.0, "order_date": "20261127", "order_time": "155900", "order_no": "SELL-ALL",
+                 "broker": "KIS"}
+        cycle = {**SOXL_LOCAL, "status": "ACTIVE", "total_qty": 12, "avg_price": 40.0, "total_spent": 480.0}
+        rows = [_row("b1", "BUY", 10, 40.0, "2026-11-20", avg=40.0, qty_after=10)]
+        engine, result, _logs = self._sync(cycle, rows, order, holdings=[])
+        stored = engine._cycle_db().get(id="c1")
+        self.assertEqual((stored["status"], stored["total_qty"]), ("COMPLETED", 0))
+        self.assertEqual(result["synced_count"], 1)
+
+    def test_failed_balance_read_keeps_the_rows_and_reports_it(self):
+        order = {"symbol": "SOXL", "status": "FILLED", "action": "SELL", "filled_qty": 16, "filled_price": 36.57,
+                 "order_price": 34.15, "order_date": "20261127", "order_time": "155900", "order_no": "0030897681",
+                 "broker": "KIS"}
+        cycle = {**CYCLE2, "total_qty": 165, "total_spent": 12449.25, "remaining_investment": 2550.75}
+        engine, result, logs = self._sync(cycle, CYCLE2_ROWS[:-1], order, holdings=[], balance_error=True)
+        self.assertEqual(engine._cycle_db().get(id="c1")["total_qty"], 149)
+        sell = [r for r in engine._trade_db().rows() if r.get("broker_order_no") == "0030897681"][0]
+        self.assertAlmostEqual(float(sell["avg_buy_price"]), 75.45, places=2)
+        self.assertEqual(result["status"], "partial_pending")
+        self.assertFalse(result["verified"])
+        self.assertEqual([u["reason"] for u in result["unresolved"]], ["ledger_unverified_without_broker_holding"])
+        self.assertIn("CYCLE_LEDGER_INCOMPLETE", [log["event_type"] for log in logs])
 
 
 if __name__ == "__main__":

@@ -47,7 +47,8 @@ TARGETS = (
 OPEN_STATUSES = ("ACTIVE", "HOLDING", "PAUSED", "PENDING_EXTENSION")
 FIELDS = ("avg_buy_price", "profit_rate", "total_qty_after", "total_spent_after")
 EVENT_RE = re.compile(
-    r"(\d+)/\d+주 @ \$([\d,]+\.?\d*), 수수료 \$([\d,]+\.?\d*), 실현수익 \$(-?[\d,]+\.?\d*).*?잔량 (\d+)주")
+    r"(?P<qty>\d+)/(?P<before>\d+)주 @ \$(?P<price>[\d,]+\.?\d*), 수수료 \$(?P<fee>[\d,]+\.?\d*), "
+    r"실현수익 \$(?P<realized>-?[\d,]+\.?\d*).*?잔량 (?P<remaining>\d+)주")
 
 
 def _num(text):
@@ -85,18 +86,24 @@ def build_plan(db):
                 or str(row["trade_date"] or "")[:10] != day):
             refusals.append(f"{day} 매도 행의 수량·가격·날짜가 예상과 다름")
             continue
+        if str(row.get("status") or "FILLED").upper() != "FILLED":
+            refusals.append(f"{day} 매도 행 상태가 FILLED가 아님: {row.get('status')}")
+            continue
         matches = []
         for event in events:
             m = EVENT_RE.search(str(event["message"] or ""))
-            if m and int(m.group(1)) == qty and abs(_num(m.group(2)) - price) < 1e-6:
+            if m and int(m.group("qty")) == qty and abs(_num(m.group("price")) - price) < 1e-6:
                 matches.append((event, m))
         if len(matches) != 1:
             refusals.append(f"{day} 매도 {qty}주 체결 이벤트가 {len(matches)}개")
             continue
         event, m = matches[0]
-        commission = _num(m.group(3))
-        realized = _num(m.group(4))
-        remaining = int(m.group(5))
+        commission = _num(m.group("fee"))
+        realized = _num(m.group("realized"))
+        remaining = int(m.group("remaining"))
+        if int(m.group("before")) - qty != remaining:
+            refusals.append(f"{day} 체결 이벤트의 매도 전 수량·잔량이 맞지 않음")
+            continue
         amount = float(row["filled_amount"] or 0) or qty * price
         if abs(float(row["commission"] or 0) - commission) > 0.005:
             refusals.append(f"{day} 매도 행 수수료({row['commission']})가 체결 이벤트({commission})와 다름")
