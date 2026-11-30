@@ -3100,6 +3100,34 @@ class Struct:
                 "message": str(e),
             }
 
+    def _run_ks_archive_pass(self, state):
+        """One PAPER archive pass after the KS close (worker thread).
+
+        One KIS budget per pass, in symbol queries (about 14 calls each): the
+        ETF archive goes first and the universe archive gets what is left.
+        The day is marked done only when both are finished."""
+        engine = self.daytrade_engine
+        etf_day = ""
+        budget = int(getattr(engine, "_KS_ARCHIVE_PASS_SYMBOL_BUDGET", 3))
+        try:
+            result = engine.archive_ks_minute_bars(max_symbols=budget)
+            if result.get("status") in ("saved", "done"):
+                etf_day = result.get("day")
+            budget -= int(result.get("attempted", 0) or 0)
+        except Exception:
+            budget = 0  # unknown use of the budget: leave the rest of the pass alone
+        # Today's discovery universe and leaderboard (OFF -> "off", no calls).
+        universe_done = False
+        try:
+            universe = engine.archive_ks_universe_minute_bars(max_symbols=max(0, budget))
+            state["ks_universe_archive_result"] = {
+                key: universe.get(key) for key in ("status", "day", "saved", "added", "failed", "remaining") if key in universe}
+            universe_done = universe.get("status") in engine._KS_UNIVERSE_TERMINAL
+        except Exception as exc:
+            state["ks_universe_archive_result"] = {"status": "error", "message": str(exc)[:200]}
+        if etf_day and universe_done:
+            state["ks_archive_day"] = etf_day
+
     def _background_worker_loop(self, generation):
         state = self._worker_state()
         last_run_ts = 0.0
@@ -3155,12 +3183,7 @@ class Struct:
                         and now_ts - float(state.get("ks_archive_try_ts", 0) or 0) >= 300):
                     state["ks_archive_try_ts"] = now_ts
                     def archive_minutes():
-                        try:
-                            result = self.daytrade_engine.archive_ks_minute_bars()
-                            if result.get("status") in ("saved", "done"):
-                                state["ks_archive_day"] = result.get("day")
-                        except Exception:
-                            pass
+                        self._run_ks_archive_pass(state)
                     state["ks_archive_thread"] = threading.Thread(target=self._account_worker_target(archive_minutes), daemon=True, name="stock8-ks-minute-archive")
                     state["ks_archive_thread"].start()
                 maintenance_enabled = self._background_maintenance_enabled()

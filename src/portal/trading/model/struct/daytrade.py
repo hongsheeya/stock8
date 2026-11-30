@@ -8,12 +8,19 @@ import math
 import os
 import subprocess
 import sys
+import threading
 import time as _time
 
 try:
     _KST_MODEL = wiz.model("portal/trading/kst")
 except Exception:
     _KST_MODEL = None
+
+# Recommendation history writer state, shared by every Daytrade instance.
+_RECO_HISTORY_STATE = sys.__dict__.setdefault("_stock8_reco_history", {})
+for _key, _value in (("lock", threading.Lock()), ("last_key", {}), ("pruned_day", {}), ("hint", {}),
+                     ("last_error", ""), ("last_error_at", ""), ("logged_error", "")):
+    _RECO_HISTORY_STATE.setdefault(_key, _value)
 
 
 def _kst_model():
@@ -1250,6 +1257,178 @@ class Daytrade:
         data["generated_date"] = self._now().strftime("%Y-%m-%d")
         data["generated_at"] = self._now().strftime("%Y-%m-%d %H:%M:%S")
         fs.write.json(self._market_data_path("recommendation.json", market=market), data)
+        # recommendation.json is overwritten on every training, so past
+        # leaderboards (and why they were blocked) were lost. Keep a dated
+        # copy for later review; a failure here must never reach the caller.
+        try:
+            self._append_recommendation_snapshot(data, market=market)
+        except Exception as exc:
+            self._note_recommendation_history_error(exc)
+
+    # =========================================================================
+    # Recommendation history (read-only research record)
+    # =========================================================================
+    # Process-wide: Daytrade objects are created per access.
+    _RECO_HISTORY_STATE = _RECO_HISTORY_STATE
+    _RECO_HISTORY_DIR = "recommendation_history"
+    _RECO_HISTORY_MAX_FILE_BYTES = 5 * 1024 * 1024
+    _RECO_HISTORY_DEDUP_SEC = 600
+    _RECO_LEADERBOARD_FIELDS = (
+        "symbol", "name", "strategy_id", "trade_ready", "quality_issues", "rank_score", "selection_score",
+        "total_return", "validation_return", "avg_profit", "validation_avg_profit", "win_rate",
+        "validation_win_rate", "avg_trades", "validation_avg_trades", "profit_factor",
+        "validation_profit_factor", "max_drawdown", "overfit_gap", "validation_robustness",
+        "graph_holdout_return", "graph_negative_fold_ratio", "graph_return_swing_pct",
+        "trend_alignment_score", "last_price", "avg_day_range_pct", "universe_source",
+    )
+
+    def _recommendation_history_dir(self, market="KS"):
+        return self._market_data_path(self._RECO_HISTORY_DIR, market=market)
+
+    def _recommendation_history_limits(self):
+        days = self._safe_int(self._config("daytrade_recommendation_history_days", "60"), 60)
+        max_mb = self._safe_float(self._config("daytrade_recommendation_history_max_mb", "100"), 100.0)
+        return max(1, min(3650, days)), max(1.0, max_mb) * 1024 * 1024
+
+    def _set_recommendation_history_hint(self, market, discovery_symbols):
+        """The KS discovery list is attached to the result only after
+        auto_train() saved it; remember it so that first save records it."""
+        try:
+            state = self._RECO_HISTORY_STATE
+            state["hint"][(self._recommendation_history_dir(market), str(market).upper())] = (
+                _time.time(), list(discovery_symbols or []))
+        except Exception as exc:
+            self._note_recommendation_history_error(exc)
+
+    def _note_recommendation_history_error(self, exc):
+        state = self._RECO_HISTORY_STATE
+        message = f"{type(exc).__name__}: {str(exc)[:200]}"
+        state["last_error"] = message
+        try:
+            state["last_error_at"] = self._now().strftime("%Y-%m-%d %H:%M:%S")
+        except Exception:
+            state["last_error_at"] = ""
+        if state.get("logged_error") != message:
+            state["logged_error"] = message
+            try:
+                sys.stderr.write(f"[stock8] 추천 이력 기록 실패: {message}\n")
+            except Exception:
+                pass
+
+    def recommendation_history_error(self):
+        state = self._RECO_HISTORY_STATE
+        return {"message": state.get("last_error", ""), "at": state.get("last_error_at", "")}
+
+    def _recommendation_snapshot_line(self, data, market="KS"):
+        market = str(market or data.get("market") or "KS").upper()
+        guard = data.get("quality_guard") if isinstance(data.get("quality_guard"), dict) else {}
+        aggregate = data.get("aggregate") if isinstance(data.get("aggregate"), dict) else {}
+        selected = data.get("selected") if isinstance(data.get("selected"), dict) else {}
+        discovery = data.get("discovery_symbols")
+        if not discovery:
+            hint = self._RECO_HISTORY_STATE["hint"].get((self._recommendation_history_dir(market), market))
+            if hint and _time.time() - hint[0] < 900:
+                discovery = hint[1]
+        leaderboard = []
+        for row in list(data.get("leaderboard") or [])[:12]:
+            if not isinstance(row, dict):
+                continue
+            item = {key: row.get(key) for key in self._RECO_LEADERBOARD_FIELDS if key in row}
+            summary = row.get("summary") if isinstance(row.get("summary"), dict) else {}
+            for key in ("day_count", "sell_event_count", "trade_win_rate"):
+                if key in summary:
+                    item[key] = summary.get(key)
+            leaderboard.append(item)
+        return {
+            "kind": "recommendation",
+            "market": market,
+            "mode": str(os.environ.get("TRADING_MODE", "PAPER") or "PAPER").strip().upper(),
+            "generated_at": data.get("generated_at", ""),
+            "requested_seed": data.get("requested_seed"),
+            "training_seed": data.get("training_seed"),
+            "price_cap_krw": data.get("price_cap_krw"),
+            "training_skipped": bool(data.get("training_skipped", False)),
+            "fallback_reason": str(data.get("fallback_reason", "") or "")[:200],
+            "selected": {"symbol": selected.get("symbol", ""), "strategy_id": selected.get("strategy_id", "")},
+            "quality_guard": {
+                "block_new_entries": bool(guard.get("block_new_entries", False)),
+                "block_category": guard.get("block_category", ""),
+                "trade_ready_count": guard.get("trade_ready_count"),
+                "issues": list(guard.get("issues", []) or [])[:5],
+            },
+            "aggregate": {key: aggregate.get(key) for key in (
+                "tested_count", "trade_ready_count", "success_rate", "avg_validation_return", "strategies_tested")
+                if key in aggregate},
+            "discovery_symbols": list(discovery or []),
+            "errors_count": len(list(data.get("errors") or [])),
+            "leaderboard": leaderboard,
+        }
+
+    def _append_recommendation_snapshot(self, data, market="KS"):
+        line = self._recommendation_snapshot_line(data, market=market)
+        # recommend() saves the same KS result twice (the second time with the
+        # discovery list); record it once.
+        key = json.dumps({k: v for k, v in line.items() if k != "generated_at"}, ensure_ascii=False, sort_keys=True, default=str)
+        return self.append_recommendation_history(line, market=market, dedup_key=key)
+
+    def append_recommendation_history(self, record, market="KS", dedup_key=None):
+        """Append one JSON line to recommendation_history/<KST date>.jsonl.
+
+        Returns True when written, False when skipped or failed. Never raises:
+        the caller is the recommendation/order path."""
+        state = self._RECO_HISTORY_STATE
+        try:
+            now = self._now()
+            directory = self._recommendation_history_dir(market)
+            root = self._fs().abspath(directory)
+            with state["lock"]:
+                last = state["last_key"].get(root)
+                if dedup_key is not None and last and last[0] == dedup_key and _time.time() - last[1] < self._RECO_HISTORY_DEDUP_SEC:
+                    return False
+                os.makedirs(root, exist_ok=True)
+                path = os.path.join(root, now.strftime("%Y-%m-%d") + ".jsonl")
+                if os.path.exists(path) and os.path.getsize(path) >= self._RECO_HISTORY_MAX_FILE_BYTES:
+                    raise RuntimeError(f"오늘 추천 이력 파일 상한({self._RECO_HISTORY_MAX_FILE_BYTES // (1024 * 1024)}MB) 도달")
+                payload = {"at": now.strftime("%Y-%m-%d %H:%M:%S"), **dict(record or {})}
+                with open(path, "a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(payload, ensure_ascii=False, default=str) + "\n")
+                if dedup_key is not None:
+                    state["last_key"][root] = (dedup_key, _time.time())
+                today = now.strftime("%Y-%m-%d")
+                if state["pruned_day"].get(root) != today:
+                    # The line is already written: a failed clean-up is
+                    # reported but does not turn the write into a failure,
+                    # and is retried on the next write.
+                    try:
+                        self._prune_recommendation_history(root, now)
+                        state["pruned_day"][root] = today
+                    except Exception as exc:
+                        self._note_recommendation_history_error(exc)
+            return True
+        except Exception as exc:
+            self._note_recommendation_history_error(exc)
+            return False
+
+    def _prune_recommendation_history(self, root, now):
+        """Drop files older than the retention, then the oldest files until
+        the folder is under its size cap (today's file is kept)."""
+        days, max_bytes = self._recommendation_history_limits()
+        cutoff = (now - datetime.timedelta(days=days)).strftime("%Y-%m-%d")
+        today = now.strftime("%Y-%m-%d")
+        files = sorted(name for name in os.listdir(root) if name.endswith(".jsonl") and len(name) == 16)
+        kept = []
+        for name in files:
+            if name[:10] < cutoff:
+                os.remove(os.path.join(root, name))
+            else:
+                kept.append(name)
+        total = sum(os.path.getsize(os.path.join(root, name)) for name in kept)
+        for name in kept:
+            if total <= max_bytes or name[:10] >= today:
+                break
+            size = os.path.getsize(os.path.join(root, name))
+            os.remove(os.path.join(root, name))
+            total -= size
 
     def _empty_recommendation(self, cache_key=None, market="KS", reason="추천 가능한 종목이 없습니다."):
         defaults = self.us_defaults() if str(market or "KS").upper() == "US" else self.defaults()
@@ -1265,14 +1444,18 @@ class Daytrade:
         result["quality_guard"] = {
             "block_new_entries": True,
             "issues": [reason],
+            "block_category": "no_candidates",
         }
         if cache_key is not None:
             result["cache_key"] = cache_key
         return result
 
     def _build_quality_guard(self, leaderboard, training_defaults, market="KS"):
+        # block_category is a label for display and history only; the
+        # decision stays block_new_entries = (trade_ready_count <= 0).
         if len(leaderboard) == 0:
-            return {"block_new_entries": True, "issues": ["학습·검증을 통과한 후보가 없습니다."]}
+            return {"block_new_entries": True, "issues": ["학습·검증을 통과한 후보가 없습니다."],
+                    "block_category": "no_candidates"}
         selected = leaderboard[0]
         trade_ready_count = len([row for row in leaderboard if row.get("trade_ready")])
         if str(market or "KS").upper() == "US":
@@ -1283,6 +1466,7 @@ class Daytrade:
                 "block_new_entries": trade_ready_count <= 0,
                 "issues": issues[:5],
                 "trade_ready_count": trade_ready_count,
+                "block_category": "quality" if trade_ready_count <= 0 else "",
             }
         issues = list(selected.get("quality_issues", []) or [])
         if trade_ready_count <= 0 and len(issues) == 0:
@@ -1291,6 +1475,7 @@ class Daytrade:
             "block_new_entries": trade_ready_count <= 0,
             "issues": issues[:5],
             "trade_ready_count": trade_ready_count,
+            "block_category": "quality" if trade_ready_count <= 0 else "",
         }
 
     def _fallback_recommendation(self, symbol="", market="KS", seed=5000000, strategy_id="", reason="", errors=None):
@@ -2975,6 +3160,7 @@ print(json.dumps({"ok": True, "rows": rows}, ensure_ascii=False))
             discovery = self._DYNAMIC_UNIVERSE_CACHE
             universe = self.candidate_universe('KS')
             fingerprint = tuple(sorted(row['symbol'] for row in universe))
+            self._set_recommendation_history_hint(market, list(fingerprint))
             if not universe:
                 result = self._empty_recommendation(market=market)
                 result['discovery'] = {'status': discovery.get('status', 'unavailable'), 'candidate_count': 0}

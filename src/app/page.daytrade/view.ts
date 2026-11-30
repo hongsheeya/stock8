@@ -348,7 +348,21 @@ export class Component implements OnInit, OnDestroy {
     }
 
     public get autoCycleExcludedItems(): any[] {
-        return this.autoCycleResult?.excluded_items || [];
+        return this.autoCycleResult?.excluded_items || this.autoCycleResult?.excluded_by_price || [];
+    }
+
+    // Why new entries are blocked: the stage that emptied the candidate list
+    // (engine block_category), not always the training quality gate.
+    public entryBlockTitle(category: any): string {
+        switch (String(category || '')) {
+            case 'lock': return '종목 잠금으로 신규 진입 후보가 없습니다';
+            case 'policy_unavailable': return '주문 정책을 읽지 못해 신규 진입 후보가 없습니다';
+            case 'strategy': return '실거래 허용 전략 후보가 없습니다';
+            case 'regime': return '시장 레짐 때문에 신규 진입을 보류했습니다';
+            case 'quality': return '추천 후보가 품질 기준에 미달합니다';
+            case 'no_candidates': return '학습된 후보가 없습니다';
+            default: return '지금은 신규 진입을 쉬는 편이 낫습니다';
+        }
     }
 
     public get dailyPnlClass(): string {
@@ -612,7 +626,7 @@ export class Component implements OnInit, OnDestroy {
         if (message.includes('후보 제외(시드 초과)')) return '남은 시드로는 지금 진입하기 어렵습니다';
         if (message.includes('후보 제외(실주문 전략 제한)')) return '현재 자동매매 대상 전략이 아닙니다';
         if (message.includes('후보 제외')) return '이번 추천에서는 제외됐습니다';
-        if (message.includes('신규 진입 차단')) return '지금은 신규 진입을 쉬는 편이 낫습니다';
+        if (message.includes('신규 진입 차단')) return this.entryBlockTitle(item?.meta?.block_category);
         if (message.includes('구매 상한 낮음')) return '매수 가능한 가격대가 많이 좁아졌습니다';
         if (message.includes('주문 실패')) return `${symbol || '선택 종목'} 주문에 실패했습니다`;
         if (message.includes('라이브 시그널 계산 실패')) return `${symbol || '선택 종목'} 시그널 계산에 실패했습니다`;
@@ -649,6 +663,9 @@ export class Component implements OnInit, OnDestroy {
         }
         if (message.includes('구매 상한 낮음')) {
             return '현금 여력이 줄어 고가 종목보다 저가 종목 위주로만 볼 수 있는 상태다.';
+        }
+        if (message.includes('신규 진입 차단') && meta.block_reason) {
+            return this.sanitizeInvestorText(meta.block_reason);
         }
         return this.sanitizeInvestorText(meta.reason || meta.message || meta.decision_reason || message || '');
     }

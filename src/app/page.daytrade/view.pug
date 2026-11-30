@@ -727,12 +727,12 @@ div(*ngIf="!loading", class="dx-page")
                                                 div(*ngIf="item.remaining_seed_after >= 0") 후 ₩{{formatNumber(item.remaining_seed_after)}}
                                     div(*ngIf="autoCycleExcludedItems.length > 0",
                                         class="mt-2 pt-2 border-t border-white/5")
-                                        div(class="text-[10px] text-amber-500 font-semibold mb-1") 예산 부족 제외 종목 (1주 진입 상한 ₩{{formatNumber(autoCycleResult.max_affordable_per_share || 0)}} 초과)
+                                        div(class="text-[10px] text-amber-500 font-semibold mb-1") 신규 진입 제외 (1주 진입 상한 ₩{{formatNumber(autoCycleResult.max_affordable_per_share || 0)}})
                                         div(*ngFor="let ex of autoCycleExcludedItems",
                                             class="py-1 text-[10px] text-slate-600 border-b border-white/5 last:border-0")
                                             div(class="flex items-center justify-between")
                                                 span {{ex.name || ex.symbol}}
-                                                span ₩{{formatNumber(ex.last_price)}}
+                                                span(*ngIf="ex.last_price > 0") ₩{{formatNumber(ex.last_price)}}
                                             div(*ngIf="ex.reason", class="mt-0.5 text-slate-500") {{ex.reason}}
 
                         // 실행 결과
