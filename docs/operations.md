@@ -22,8 +22,8 @@
 - 타임아웃 후에는 산출물·서버 로그를 먼저 확인하고 중복 재훈련 요청을 피합니다. 작업 ID/진행 조회 방식으로 바꾸는 것은 미완료 개선 항목입니다.
 - 자동 생성 개별 `optimization-report.md`와 전체 추천 JSON은 서로 다른 범위입니다.
 - 후보 0개 통과는 학습 파일 미생성과 다릅니다. 진입 기준을 낮추거나 실제 주문을 보내는 방식으로 학습 성공을 증명하지 않습니다.
-- 지난 추천은 `data/{paper|live}/daytrade[/<계좌 범위>]/{ks|us}/recommendation_history/YYYY-MM-DD.jsonl`에 남습니다. 저장마다 한 줄(`kind: recommendation`: 시드·가격 상한·leaderboard 핵심 지표·`quality_issues`·`trade_ready`), 진입 관문 결과가 바뀔 때 한 줄(`kind: entry_gate`)입니다. 기본 60일·100MB(`daytrade_recommendation_history_days`, `daytrade_recommendation_history_max_mb`), 하루 파일 5MB 상한. 기록 실패는 추천·주문에 영향이 없고 런타임 로그에만 남습니다.
-- KS 장 마감 뒤 15:40~17:00, 그날의 탐색 유니버스와 leaderboard 종목 1분봉을 `ks_minute_archive/universe/YYYY-MM-DD.json`에 보관합니다(ETF 7종 아카이브와 같은 형식, 이미 ETF 아카이브에 있는 종목은 건너뜀). PAPER 워커만 기본으로 하며, 국장 단타 자동매매가 OFF면 아무것도 하지 않습니다. 5분마다 최대 3종목, 실패 종목은 `failures`에 기록(3회 후 중단)하고 빈 봉으로 저장하지 않습니다. 기본 90일·400MB·하루 40종목(`daytrade_ks_universe_archive_days`, `_max_mb`, `_max_symbols`), 끄기는 `daytrade_ks_universe_archive_enabled=false`. LIVE에는 붙이지 않았습니다(실주문과 KIS 한도를 나눠 쓰므로). PAPER가 같은 KIS 탐색 유니버스를 보관합니다.
+- 지난 추천은 `data/{paper|live}/daytrade[/<계좌 범위>]/{ks|us}/recommendation_history/YYYY-MM-DD.jsonl`에 남습니다. 저장마다 한 줄(`kind: recommendation`: 시드·가격 상한·leaderboard 핵심 지표·`quality_issues`·`trade_ready`), 진입 관문 결과가 바뀔 때 한 줄(`kind: entry_gate`)입니다. 기본 60일·100MB(`daytrade_recommendation_history_days`, `daytrade_recommendation_history_max_mb`), 하루 파일 5MB 상한. 기록이나 정리에 실패해도 추천·주문에는 영향이 없습니다. 실패는 서버 프로세스의 표준오류 로그에 `[stock8] 추천 이력 기록 실패`로 같은 사유당 한 번 남고, 단타 진입 워커가 다음 점검(정규장 중) 때 런타임 로그 경고 "추천 이력 기록 실패 (KS|US): …"로 한 번 옮겨 적습니다. 정리(prune) 실패는 기록 성공으로 처리하고 다음 기록 때 다시 정리합니다.
+- KS 장 마감 뒤 15:40~17:00, 그날의 탐색 유니버스와 leaderboard 종목 1분봉을 `ks_minute_archive/universe/YYYY-MM-DD.json`에 보관합니다(ETF 7종 아카이브와 같은 형식, 이미 ETF 아카이브에 있는 종목은 건너뜀). PAPER 워커만 기본으로 하며, 국장 단타 자동매매가 OFF면 아무것도 하지 않습니다. 5분마다 한 회차이며, 회차당 KIS 예산은 종목 조회 3건(종목당 약 14호출, 약 42호출)입니다. 같은 회차에 ETF 보관이 먼저 쓰고 남은 만큼만 유니버스를 받습니다. 종목 안의 페이지는 PAPER 게이트웨이 간격(호출당 1.1초 이상)을 따르고, 다음 종목은 페이지당 2초가 지난 뒤 시작합니다(평균 2초에 1호출 이하). 실패 종목은 `failures`에 기록(3회 후 중단)하고 빈 봉으로 저장하지 않습니다. 첫 봉이 09:05보다 늦거나 마지막 봉이 15:19보다 이르면 `incomplete`로 기록해 다시 받고, 잘린 봉은 `bars`가 아닌 `partial_bars`에만 둡니다(수능일처럼 장 시간이 바뀐 날은 `incomplete`로 남음). 조회 제한 시간 60초, 파일은 임시 파일을 만든 뒤 교체합니다. 기본 90일·400MB·하루 40종목(`daytrade_ks_universe_archive_days`, `_max_mb`, `_max_symbols`), 끄기는 `daytrade_ks_universe_archive_enabled=false`. LIVE에서는 실행하지 않습니다(함수 첫 줄에서 PAPER가 아니면 `disabled`). 실주문과 KIS 한도를 나눠 쓰기 때문입니다. LIVE와 PAPER의 탐색 유니버스는 같은 KIS 순위에서 오지만 같다고 보장되지 않습니다(11-30에는 같았음). PAPER 국장 단타가 OFF면 보관되지 않습니다.
 
 ## 손익 조회가 느릴 때
 
@@ -49,6 +49,7 @@ RUNNING은 워커 생존 표시입니다. 다음 조건을 순서대로 분리�
 | `block_category` | 뜻 | 확인할 것 |
 |---|---|---|
 | `lock` | 추천 종목이 모두 잠김 (LIVE는 잠금 목록에 없는 종목을 잠긴 것으로 봄) | 잠금 해제는 사용자가 직접 결정 |
+| `policy_unavailable` | 주문 정책을 읽지 못해(정책 없음·조회 실패) 모든 종목이 제외됨 | 주문 정책·계좌 설정. 잠금 해제로 해결되지 않음 |
 | `strategy` | 잠금은 풀렸지만 실거래 미지원 전략뿐 | 전략 `live_supported` |
 | `regime` | 시장 레짐 정책이 남은 후보를 모두 제외 | `market_regime` |
 | `quality` | 남은 후보 중 품질 기준 통과(`trade_ready`)가 없음 | 1순위 후보의 `quality_issues` |
