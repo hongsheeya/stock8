@@ -64,6 +64,7 @@ class UsCycleBudgetTests(unittest.TestCase):
             _with_regime_trend_candidates=lambda rows, payload, market='US': rows,
             _with_momentum_candidates=lambda rows, payload, market='US': rows,
             _without_paused_entries=lambda rows, market='KS': rows,
+            _entry_block_from=lambda excluded: None,
             _config=lambda key, default=None: default)
         result = ns['us_auto_cycle'](engine, requested_seed=seed)
         return result, engine
