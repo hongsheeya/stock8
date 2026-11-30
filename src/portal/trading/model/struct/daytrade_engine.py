@@ -1013,8 +1013,9 @@ class DomesticDaytradeEngine:
         left = [symbol for symbol in self._KS_ARCHIVE_SYMBOLS if symbol not in payload.get("bars", {})]
         if not left:
             self._append_runtime_log("info", f"국장 분봉 보관 완료 {day}: {len(payload['bars'])}종목", dedup_sec=3600)
-            return {"status": "saved", "day": day, "symbols": sorted(payload["bars"])}
-        return {"status": "partial" if payload.get("bars") else "empty", "day": day, "missing": left, "errors": errors}
+            return {"status": "saved", "day": day, "symbols": sorted(payload["bars"]), "attempted": len(added) + len(errors)}
+        return {"status": "partial" if payload.get("bars") else "empty", "day": day, "missing": left, "errors": errors,
+                "attempted": len(added) + len(errors)}
 
     # 10-21: the trend rule's evidence was 60 days of Yahoo 5m bars; Yahoo's
     # hourly history disagreed (-13.8% vs +63.9% on the same days) because it
@@ -1073,6 +1074,262 @@ class DomesticDaytradeEngine:
             state["running"] = False
             state["finished_at"] = self._timestamp()
         return dict(state)
+
+    # 11-30: only the seven ETFs above had minute bars, so blocked candidates
+    # (KH바텍, 지니언스, ...) could not be replayed the next day. After the KS
+    # close, also keep today's discovery universe and leaderboard symbols.
+    # Market data only, one file per day under ks_minute_archive/universe/.
+    _KS_UNIVERSE_ARCHIVE_UNTIL_HHMM = 1700  # before US premarket (17:00 KST in DST)
+    _KS_UNIVERSE_MAX_ATTEMPTS = 3
+    _KS_UNIVERSE_TERMINAL = ("done", "saved", "off", "disabled", "holiday", "no_universe", "window_closed")
+    _KS_UNIVERSE_STATE = sys.__dict__.setdefault("_stock8_ks_universe_archive", {})
+    # KIS budget of one archive pass (ETF archive + universe archive) in
+    # symbol queries. One full-day query walks back 30 bars per page from
+    # 15:30, about 14 pages, so 3 symbols = about 42 KIS calls per pass.
+    _KS_ARCHIVE_PASS_SYMBOL_BUDGET = 3
+    # A saved day must cover the session: first bar by 09:05, last bar from
+    # 15:19 (a later open, e.g. the CSAT day, stays "incomplete").
+    _KS_SESSION_FIRST_BAR_LATEST = "09:05"
+    _KS_SESSION_LAST_BAR_EARLIEST = "15:19"
+
+    def _ks_universe_archive_dir(self):
+        return f"{self._data_root()}/ks_minute_archive/universe"
+
+    def _ks_universe_archive_path(self, day):
+        return f"{self._ks_universe_archive_dir()}/{day}.json"
+
+    def _ks_universe_archive_limits(self):
+        days = max(1, min(3650, self._safe_int(self._config("daytrade_ks_universe_archive_days", "90"), 90)))
+        max_mb = max(10.0, self._safe_float(self._config("daytrade_ks_universe_archive_max_mb", "400"), 400.0))
+        max_symbols = max(1, min(100, self._safe_int(self._config("daytrade_ks_universe_archive_max_symbols", "40"), 40)))
+        return days, max_mb * 1024 * 1024, max_symbols
+
+    def _ks_universe_symbols(self, day, cap):
+        """Today's KS universe: leaderboard symbols first, then discovery
+        symbols, from today's recommendation history (every retraining) and
+        the latest recommendation. Returns (symbols, latest generated_at)."""
+        leaders, discovery, generated_at = [], [], ""
+        try:
+            directory = self.strategy._recommendation_history_dir("KS")
+            path = os.path.join(self._fs().abspath(directory), f"{day}.jsonl")
+            if os.path.exists(path):
+                with open(path, encoding="utf-8") as handle:
+                    for raw in handle:
+                        try:
+                            row = json.loads(raw)
+                        except ValueError:
+                            continue
+                        if row.get("kind") != "recommendation" or str(row.get("market", "")).upper() != "KS":
+                            continue
+                        leaders.extend(str((item or {}).get("symbol", "") or "") for item in row.get("leaderboard", []) or [])
+                        discovery.extend(str(item or "") for item in row.get("discovery_symbols", []) or [])
+                        generated_at = str(row.get("generated_at", "") or generated_at)
+        except Exception:
+            pass
+        latest = self.strategy.latest_recommendation(allow_stale_day=False, market="KS") or {}
+        if latest:
+            leaders.extend(str((item or {}).get("symbol", "") or "") for item in latest.get("leaderboard", []) or [])
+            discovery.extend(str(item or "") for item in latest.get("discovery_symbols", []) or [])
+            generated_at = str(latest.get("generated_at", "") or generated_at)
+        symbols = []
+        for symbol in leaders + discovery:
+            symbol = symbol.strip().upper()
+            if len(symbol) == 6 and symbol.isalnum() and symbol not in symbols:
+                symbols.append(symbol)
+        return symbols[:cap], generated_at
+
+    def _ks_session_coverage_issue(self, rows):
+        """'' when the bars cover the regular session, else why not."""
+        times = sorted(str((bar or {}).get("time", "") or "")[:5] for bar in rows)
+        times = [value for value in times if len(value) == 5]
+        if not times:
+            return "incomplete: 시각 없음"
+        if times[0] > self._KS_SESSION_FIRST_BAR_LATEST or times[-1] < self._KS_SESSION_LAST_BAR_EARLIEST:
+            return f"incomplete: {times[0]}~{times[-1]} ({len(rows)}봉)"
+        return ""
+
+    def _read_json_file(self, rel_path):
+        path = self._fs().abspath(rel_path)
+        if not os.path.exists(path):
+            return None
+        try:
+            with open(path, encoding="utf-8") as handle:
+                return json.load(handle)
+        except ValueError:
+            return None  # a damaged file is rebuilt by this pass
+
+    def _write_json_atomic(self, rel_path, payload, retries=5, sleep=None):
+        """Write to a temporary file, then os.replace() it over the target, so
+        a reader never sees half a file. Windows can refuse the replace while
+        another process has the file open; retry briefly."""
+        sleep = sleep or _clock.sleep
+        path = self._fs().abspath(rel_path)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, ensure_ascii=False)
+            for attempt in range(max(1, int(retries))):
+                try:
+                    os.replace(tmp, path)
+                    return
+                except PermissionError:
+                    if attempt >= max(1, int(retries)) - 1:
+                        raise
+                    sleep(0.1 * (attempt + 1))
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+
+    def archive_ks_universe_minute_bars(self, max_symbols=_KS_ARCHIVE_PASS_SYMBOL_BUDGET, min_interval_sec=2.0, sleep=None, clock=None):
+        """One pass of the universe archive. PAPER only.
+
+        KIS budget: at most `max_symbols` symbol queries per pass (the PAPER
+        worker passes what the ETF archive left of _KS_ARCHIVE_PASS_SYMBOL_BUDGET,
+        about 14 calls per symbol). Within one symbol the pages go at the
+        PAPER gateway's own pace (one call per >= 1.1 s, shared across
+        processes); before the next symbol the pass waits until
+        `min_interval_sec` per page has passed, so on average the archive
+        takes at most one call per 2 s and leaves the gateway at least half
+        free for exits and other workers.
+
+        OFF (daytrade auto OFF, feature OFF, hard lock or the archive switch)
+        does nothing at all. Re-running the same day skips saved symbols. A
+        failed or truncated symbol (session not covered, see
+        _ks_session_coverage_issue) is recorded under `failures` (never saved
+        as complete bars; truncated rows go to `partial_bars`) and retried on
+        later passes up to _KS_UNIVERSE_MAX_ATTEMPTS.
+
+        LIVE never runs this: its KIS limit is shared with real orders. The
+        LIVE and PAPER discovery universes come from the same KIS rankings
+        but are not guaranteed to be identical (11-30 they were)."""
+        now = self._now()
+        day = now.strftime("%Y-%m-%d")
+        if not _PAPER_MODE:
+            return {"status": "disabled", "day": day, "reason": "PAPER 전용"}
+        if not self.auto_enabled(market="KS"):
+            return {"status": "off", "day": day}
+        if str(self._config("daytrade_ks_universe_archive_enabled", "true") or "true").strip().lower() not in ("1", "true", "yes", "on"):
+            return {"status": "disabled", "day": day}
+        if now.weekday() >= 5 or self._ks_holiday(now):
+            return {"status": "holiday", "day": day}
+        hhmm = now.hour * 100 + now.minute
+        if hhmm < self._KS_ARCHIVE_AFTER_HHMM:
+            return {"status": "waiting", "day": day}
+        if hhmm >= self._KS_UNIVERSE_ARCHIVE_UNTIL_HHMM:
+            return {"status": "window_closed", "day": day}
+        budget = max(0, min(int(max_symbols), self._KS_ARCHIVE_PASS_SYMBOL_BUDGET))
+        if budget <= 0:
+            return {"status": "deferred", "day": day, "reason": "이번 회차 KIS 예산을 ETF 보관이 사용"}
+        days, max_bytes, cap = self._ks_universe_archive_limits()
+        symbols, generated_at = self._ks_universe_symbols(day, cap)
+        if not symbols:
+            return {"status": "no_universe", "day": day}
+        fs = self._fs()
+        path = self._ks_universe_archive_path(day)
+        payload = {"date": day, "source": "kis_inquire_time_itemchartprice", "scope": "universe",
+                   "bars": {}, "partial_bars": {}, "errors": {}, "failures": {}, "universe": {}}
+        loaded = self._read_json_file(path)
+        if isinstance(loaded, dict):
+            payload.update(loaded)
+        for key in ("bars", "partial_bars", "errors", "failures", "universe"):
+            if not isinstance(payload.get(key), dict):
+                payload[key] = {}
+        etf_saved = set()
+        etf_path = self._ks_minute_archive_path(day)
+        if fs.exists(etf_path):
+            etf_saved = set(((fs.read.json(etf_path, default=None) or {}).get("bars") or {}).keys())
+        bars, partial, failures, errors = payload["bars"], payload["partial_bars"], payload["failures"], payload["errors"]
+        todo = [symbol for symbol in symbols if symbol not in bars and symbol not in etf_saved
+                and not (failures.get(symbol) or {}).get("final")]
+        payload["universe"] = {
+            "symbols": symbols,
+            "recommendation_generated_at": generated_at,
+            "in_etf_archive": sorted(etf_saved & set(symbols)),
+        }
+        if not todo:
+            self._prune_ks_universe_archive(day, days, max_bytes)
+            return {"status": "done", "day": day, "saved": len(bars), "failed": sorted(failures)}
+        api = self.struct.kis_api
+        sleep = sleep or _clock.sleep
+        clock = clock or _clock.monotonic
+        pace = self._KS_UNIVERSE_STATE.setdefault(self._data_root(), {"next_call_at": 0.0})
+        added, failed = [], []
+        for symbol in todo[:budget]:
+            wait = float(pace.get("next_call_at", 0.0) or 0.0) - clock()
+            if wait > 0:
+                sleep(wait)
+            started = clock()
+            rows, error = [], ""
+            try:
+                with api.request_options(timeout=60, retries=1):
+                    fetched = api.get_domestic_minute_bars(symbol, since_hhmmss="090000", max_pages=16)
+                rows = [bar for bar in fetched or [] if str((bar or {}).get("date", "")) == day
+                        and self._safe_float((bar or {}).get("close", 0), 0) > 0]
+                error = "no bars" if not rows else self._ks_session_coverage_issue(rows)
+            except Exception as exc:
+                error = str(exc)[:200] or type(exc).__name__
+            # About 30 bars per page; wait min_interval_sec per page in all.
+            pages = max(1, math.ceil(len(rows) / 30.0))
+            pace["next_call_at"] = started + pages * max(0.0, float(min_interval_sec))
+            if rows and not error:
+                bars[symbol] = rows
+                for store in (partial, failures, errors):
+                    store.pop(symbol, None)
+                added.append(symbol)
+                continue
+            if rows:
+                partial[symbol] = rows  # kept for reference, never as a complete day
+            attempts = self._safe_int((failures.get(symbol) or {}).get("attempts", 0), 0) + 1
+            failures[symbol] = {"error": error, "attempts": attempts, "last_at": self._timestamp(),
+                                "incomplete": error.startswith("incomplete"),
+                                "final": attempts >= self._KS_UNIVERSE_MAX_ATTEMPTS}
+            errors[symbol] = error
+            failed.append(symbol)
+        payload["updated_at"] = self._timestamp()
+        self._write_json_atomic(path, payload, sleep=sleep)
+        left = [symbol for symbol in symbols if symbol not in bars and symbol not in etf_saved
+                and not (failures.get(symbol) or {}).get("final")]
+        if not left:
+            final_failed = sorted(symbol for symbol in failures if (failures.get(symbol) or {}).get("final"))
+            self._append_runtime_log("info", f"국장 유니버스 분봉 보관 완료 {day}: 저장 {len(bars)}종목 · 실패 {len(final_failed)}종목",
+                                     meta={"failed": final_failed[:20]}, dedup_sec=3600)
+            self._prune_ks_universe_archive(day, days, max_bytes)
+            return {"status": "saved", "day": day, "saved": len(bars), "added": added, "failed": final_failed}
+        return {"status": "partial", "day": day, "added": added, "failed": failed, "remaining": left}
+
+    def _prune_ks_universe_archive(self, day, days, max_bytes):
+        """Once a day: drop universe files older than `days`, then the oldest
+        until the folder is under `max_bytes`. Today's file is kept. The ETF
+        archive next to it is never touched. The day is marked only after a
+        prune that succeeded, so a failure is retried on the next pass."""
+        marker = self._KS_UNIVERSE_STATE.setdefault(f"pruned:{self._data_root()}", {"day": ""})
+        if marker.get("day") == day:
+            return
+        try:
+            root = self._fs().abspath(self._ks_universe_archive_dir())
+            if os.path.isdir(root):
+                cutoff = (datetime.datetime.strptime(day, "%Y-%m-%d") - datetime.timedelta(days=days)).strftime("%Y-%m-%d")
+                files = sorted(name for name in os.listdir(root) if name.endswith(".json") and len(name) == 15)
+                kept = []
+                for name in files:
+                    if name[:10] < cutoff:
+                        os.remove(os.path.join(root, name))
+                    else:
+                        kept.append(name)
+                total = sum(os.path.getsize(os.path.join(root, name)) for name in kept)
+                for name in kept:
+                    if total <= max_bytes or name[:10] >= day:
+                        break
+                    size = os.path.getsize(os.path.join(root, name))
+                    os.remove(os.path.join(root, name))
+                    total -= size
+            marker["day"] = day
+        except Exception as exc:
+            self._append_runtime_log("warning", f"국장 유니버스 분봉 정리 실패: {str(exc)[:160]}", dedup_sec=3600)
 
     def _regime_trend_reversed_today(self, state, market="KS"):
         """10-19: KOSDAQ150 gapped +2% and then ranged around its VWAP, so the
@@ -4405,16 +4662,24 @@ class DomesticDaytradeEngine:
                 })
 
         daily_loss = self.daily_loss_status(requested_seed=effective_seed, market="KS")
+        try:
+            entry_block = self._entry_block_from(excluded_by_price)
+        except Exception as exc:
+            entry_block = None
+            self._append_runtime_log("warning", f"진입 차단 사유 표시 실패 (KS): {str(exc)[:120]}", dedup_sec=3600)
         message = f"국내 주식 자동 점검 완료. 후보 {len(candidate_rows)}개를 점검했습니다."
         if executed_count > 0:
             message = f"국내 단타 자동순환으로 {executed_count}건의 주문을 실행했습니다."
+        elif len(candidate_rows) == 0 and entry_block:
+            # 11-30: the gate entry used to be reported as a seed shortage.
+            message = f"신규 진입 차단: {entry_block['reason']}"
         elif len(candidate_rows) == 0 and excluded_by_price:
             msg_names = ", ".join([x.get("name", x.get("symbol", "")) for x in excluded_by_price[:3]])
             message = f"시드 한도 때문에 신규 진입 가능한 국내 후보가 없습니다. ({msg_names})"
         elif daily_loss.get("halt_new_buys"):
             message = "일일 손실 제한에 도달해 국내 신규 단타 진입을 차단했습니다."
 
-        return {
+        payload = {
             "executed": executed_count > 0,
             "executed_count": executed_count,
             "message": message,
@@ -4427,6 +4692,15 @@ class DomesticDaytradeEngine:
             "max_affordable_per_share": max_affordable,
             "max_symbols": candidate_payload.get("max_symbols", self._auto_max_symbols(market="KS")),
         }
+        if entry_block:
+            # Display only: a failure here must not drop the results above.
+            try:
+                payload["entry_block"] = entry_block
+                if executed_count == 0:
+                    payload["wait_summary"] = self._entry_block_wait_summary(entry_block, results, market="KS")
+            except Exception as exc:
+                self._append_runtime_log("warning", f"진입 차단 사유 표시 실패 (KS): {str(exc)[:120]}", dedup_sec=3600)
+        return payload
 
     def _vrev_preflight_check(self, symbol, market, bar, profile):
         """vrev 라이브 진입 직전 하락 추세/과도한 이탈 위험 점검"""
@@ -7069,12 +7343,186 @@ class DomesticDaytradeEngine:
         payload["candidate_universe_count"] = len(universe)
         return payload
 
+    # Display labels of the new-entry gate stages (auto_candidates).
+    _ENTRY_GATE_LABELS = {
+        "lock": "종목 잠금",
+        "policy_unavailable": "주문 정책 확인 불가",
+        "strategy": "실거래 전략 제한",
+        "regime": "시장 레짐 제외",
+        "quality": "추천 품질 가드",
+        "no_candidates": "학습 후보 없음",
+    }
+    _ENTRY_GATE_HISTORY_STATE = sys.__dict__.setdefault("_stock8_entry_gate_history", {})
+
+    def _order_policy_state(self):
+        """Whether the order policy could be read: "ok", "missing" (no policy
+        object) or "error" (read failed). Only used to word a block: when
+        nothing passed analysis_allowed() because the policy is unreadable,
+        the block must not suggest unlocking symbols."""
+        policy = getattr(self.struct, "order_policy", None)
+        if policy is None:
+            return "ok" if _PAPER_MODE else "missing"
+        try:
+            state = policy.read()
+        except Exception:
+            return "error"
+        if not isinstance(state, dict) or not isinstance(state.get("symbols"), dict):
+            return "error"
+        return "ok"
+
+    def _log_entry_gate_display_error(self, exc, market="KS"):
+        try:
+            market_key = self._market_key(market)
+            self._append_runtime_log("warning", f"진입 차단 사유 표시 실패 ({market_key}): {type(exc).__name__}: {str(exc)[:120]}",
+                                     market=market_key, dedup_sec=3600)
+        except Exception:
+            pass
+
+    def _annotate_entry_gate(self, guard, market="KS", counts=None, top=None, regime_exclusions=None,
+                             market_regime=None, recommendation=None, policy_state="ok"):
+        """Label why new entries are blocked. Display and history only: the
+        returned dict keeps block_new_entries, issues and trade_ready_count
+        exactly as the quality guard produced them."""
+        guard = dict(guard or {})
+        counts = dict(counts or {})
+        blocked = bool(guard.get("block_new_entries"))
+        category, reason = "", ""
+        if blocked:
+            total = self._safe_int(counts.get("leaderboard", 0), 0)
+            locked = self._safe_int(counts.get("locked", 0), 0)
+            after_lock = total - locked
+            after_strategy = after_lock - self._safe_int(counts.get("strategy_blocked", 0), 0)
+            eligible = self._safe_int(counts.get("eligible", 0), 0)
+            locked_note = f" · 잠김 {locked}개 제외" if locked > 0 else ""
+            if total <= 0:
+                category = "no_candidates"
+                detail = ""
+                if isinstance(recommendation, dict):
+                    rec_guard = recommendation.get("quality_guard") if isinstance(recommendation.get("quality_guard"), dict) else {}
+                    detail = str(recommendation.get("fallback_reason", "") or "") or next(
+                        (str(issue) for issue in (rec_guard.get("issues", []) or []) if str(issue).strip()), "")
+                else:
+                    detail = "추천 결과 없음"
+                reason = "학습 후보 없음" + (f" ({detail[:120]})" if detail else "")
+            elif after_lock <= 0 and policy_state != "ok":
+                category = "policy_unavailable"
+                reason = f"주문 정책을 읽지 못해 후보 없음 (추천 {total}개 모두 제외 · 주문 정책·계좌 설정 확인 필요)"
+            elif after_lock <= 0:
+                category = "lock"
+                reason = f"종목 잠금으로 후보 없음 (추천 {total}개 모두 잠김 · 잠금 해제는 사용자 직접)"
+            elif after_strategy <= 0:
+                category = "strategy"
+                reason = f"실거래 허용 전략 후보 없음 (잠금 해제된 {after_lock}개 모두 실거래 미지원 전략{locked_note})"
+            elif eligible <= 0:
+                category = "regime"
+                regime = str((market_regime or {}).get("regime", "") or "")
+                first = next((str((row or {}).get("reason", "") or "") for row in (regime_exclusions or [])), "")
+                reason = (f"레짐 제외로 후보 없음 (시장 레짐 {regime} · {len(regime_exclusions or [])}개 제외"
+                          f"{': ' + first if first else ''}{locked_note})")
+            else:
+                category = "quality"
+                top = top or {}
+                name = str(top.get("name", "") or top.get("symbol", "") or "")
+                issues = [str(item) for item in (top.get("quality_issues") or guard.get("issues") or []) if str(item).strip()]
+                reason = (f"품질 기준 미달 (1순위 {name} {top.get('strategy_id', '')}: {', '.join(issues[:3]) or '세부 사유 없음'}"
+                          f" · 후보 {eligible}개 중 통과 0{locked_note})")
+        guard["block_category"] = category
+        guard["block_reason"] = reason
+        guard["filtered_counts"] = counts
+        return guard
+
+    def _record_entry_gate_history(self, guard, market="KS", recommendation=None):
+        """Append a gate line to the recommendation history when the gate's
+        outcome changes. Never raises; a failed write is only logged."""
+        try:
+            strategy = self.strategy
+            append = getattr(strategy, "append_recommendation_history", None)
+            if append is None:
+                return
+            market_key = self._market_key(market)
+            # Training snapshots are written by the strategy, which has no
+            # runtime log; report its latest failure here once.
+            self._surface_history_error(strategy, market_key)
+            guard = guard if isinstance(guard, dict) else {}
+            rec = recommendation if isinstance(recommendation, dict) else {}
+            filtered_counts = guard.get("filtered_counts")
+            record = {
+                "kind": "entry_gate",
+                "market": market_key,
+                "mode": _TRADING_MODE,
+                "block_new_entries": bool(guard.get("block_new_entries", False)),
+                "block_category": str(guard.get("block_category", "") or ""),
+                "block_reason": str(guard.get("block_reason", "") or ""),
+                "filtered_counts": dict(filtered_counts) if isinstance(filtered_counts, dict) else {},
+                "trade_ready_count": guard.get("trade_ready_count"),
+                "paper_exploration": bool(guard.get("paper_exploration", False)),
+                "recommendation_generated_at": str(rec.get("generated_at", "") or ""),
+                "market_regime": str((rec.get("market_regime") or {}).get("regime", "") or ""),
+            }
+            signature = json.dumps({k: v for k, v in record.items() if k != "block_reason"}, sort_keys=True, default=str)
+            state_key = f"{self._data_root()}|{market_key}"
+            if self._ENTRY_GATE_HISTORY_STATE.get(state_key) == signature:
+                return
+            self._ENTRY_GATE_HISTORY_STATE[state_key] = signature
+            if append(record, market=market_key) is False:
+                self._surface_history_error(strategy, market_key, fallback="원인 미상")
+        except Exception as exc:
+            try:
+                self._append_runtime_log("warning", f"추천 이력 기록 실패 ({market}): {str(exc)[:160]}", dedup_sec=3600)
+            except Exception:
+                pass
+
+    def _surface_history_error(self, strategy, market_key, fallback=""):
+        getter = getattr(strategy, "recommendation_history_error", None)
+        error = (getter() or {}) if getter is not None else {}
+        message = str(error.get("message", "") or "") or fallback
+        state_key = f"error|{self._data_root()}"
+        if not message or self._ENTRY_GATE_HISTORY_STATE.get(state_key) == message:
+            return
+        self._ENTRY_GATE_HISTORY_STATE[state_key] = message
+        self._append_runtime_log("warning", f"추천 이력 기록 실패 ({market_key}): {message[:160]}", market=market_key, dedup_sec=3600)
+
+    def _entry_block_from(self, excluded_by_price):
+        """The gate entry auto_candidates adds when it blocks new entries."""
+        for item in list(excluded_by_price or []):
+            if isinstance(item, dict) and not item.get("symbol") and "block_category" in item:
+                return {
+                    "category": str(item.get("block_category", "") or ""),
+                    "label": str(item.get("name", "") or ""),
+                    "reason": str(item.get("block_reason", "") or item.get("reason", "") or ""),
+                    "filtered_counts": dict(item.get("filtered_counts")) if isinstance(item.get("filtered_counts"), dict) else {},
+                }
+        return None
+
+    def _entry_block_wait_summary(self, entry_block, results=None, market="KS"):
+        counts = entry_block.get("filtered_counts", {}) or {}
+        pills = []
+        for key, label in (("locked", "잠김"), ("strategy_blocked", "전략 제한"), ("regime_excluded", "레짐 제외")):
+            value = self._safe_int(counts.get(key, 0), 0)
+            if value > 0:
+                pills.append({"reason": label, "count": value})
+        failing = self._safe_int(counts.get("eligible", 0), 0) - self._safe_int(counts.get("trade_ready", 0), 0)
+        if failing > 0:
+            pills.append({"reason": "품질 미달", "count": failing})
+        return {
+            "market": self._market_key(market),
+            "state_label": entry_block.get("label") or "신규 진입 차단",
+            "message": entry_block.get("reason", ""),
+            "block_category": entry_block.get("category", ""),
+            "filtered_counts": dict(counts),
+            "checked_count": self._safe_int(counts.get("leaderboard", 0), 0),
+            "hold_count": len(list(results or [])),
+            "reason_summary": pills,
+        }
+
     def _auto_cycle_wait_summary(self, results, excluded_by_price, daily_loss, market="KS"):
         reason_counts = {}
         for item in list(excluded_by_price or []):
             reason = str((item or {}).get("reason", "") or "").strip()
             label = reason
-            if "품질" in reason or "검증" in reason or "trade_ready" in reason:
+            if (item or {}).get("block_category"):
+                label = self._ENTRY_GATE_LABELS.get(str(item.get("block_category")), label)
+            elif "품질" in reason or "검증" in reason or "trade_ready" in reason:
                 label = "품질 게이트 대기"
             elif "시드" in reason or "1주" in reason or "상한" in reason:
                 label = "시드 대기"
@@ -7289,7 +7737,12 @@ class DomesticDaytradeEngine:
             remaining = [item for item in valid if item not in diversified]
             valid = diversified + remaining
 
-        live_valid = [item for item in valid if self.analysis_allowed(item.get('symbol', '')) and self._live_strategy_allowed(item.get("strategy_id", "vrev"), market=market)]
+        # Same filters and order as before; the stages are only counted so a
+        # block can say which one emptied the list (11-30: every LIVE symbol
+        # was locked, yet the log blamed the training quality gate).
+        lock_passed = [item for item in valid if self.analysis_allowed(item.get('symbol', ''))]
+        live_valid = [item for item in lock_passed if self._live_strategy_allowed(item.get("strategy_id", "vrev"), market=market)]
+        strategy_passed_count = len(live_valid)
         regime_exclusions = []
         market_regime = {"regime": "N/A", "reason": "미장 별도 전략"}
         if self._is_us_market(market) is False:
@@ -7303,6 +7756,29 @@ class DomesticDaytradeEngine:
             "issues": [],
             "trade_ready_count": len([row for row in live_valid if row.get("trade_ready")]),
         }
+        # Labels are display only: if building them fails, keep the guard
+        # exactly as the quality check produced it and carry on.
+        try:
+            policy_state = self._order_policy_state() if valid and not lock_passed else "ok"
+            live_quality_guard = self._annotate_entry_gate(
+                live_quality_guard,
+                market=market,
+                counts={
+                    "leaderboard": len(valid),
+                    "locked": len(valid) - len(lock_passed),
+                    "strategy_blocked": len(lock_passed) - strategy_passed_count,
+                    "regime_excluded": len(regime_exclusions),
+                    "eligible": len(live_valid),
+                    "trade_ready": len([row for row in live_valid if row.get("trade_ready")]),
+                },
+                top=live_valid[0] if live_valid else None,
+                regime_exclusions=regime_exclusions,
+                market_regime=market_regime,
+                recommendation=recommendation,
+                policy_state=policy_state,
+            )
+        except Exception as exc:
+            self._log_entry_gate_display_error(exc, market)
         if isinstance(recommendation, dict):
             recommendation["live_quality_guard"] = live_quality_guard
             recommendation["market_regime"] = market_regime
@@ -7349,17 +7825,24 @@ class DomesticDaytradeEngine:
                 recommendation["live_quality_guard"] = quality_guard
         elif _PAPER_MODE:
             quality_guard = {**quality_guard, "paper_exploration": False}
+        self._record_entry_gate_history(quality_guard, market=market, recommendation=recommendation)
         if quality_guard.get("block_new_entries"):
-            guard_reason = " / ".join(quality_guard.get("issues", [])[:3])
+            guard_reason = str(quality_guard.get("block_reason", "") or "") or " / ".join(quality_guard.get("issues", [])[:3])
             if guard_reason == "":
                 guard_reason = "실주문 가능한 V-REV 후보가 없어 신규 진입을 차단했습니다."
             self._append_runtime_log("warning", f"단타 신규 진입 차단 ({market}): {guard_reason}", meta=quality_guard, dedup_sec=300)
+            category = str(quality_guard.get("block_category", "") or "")
+            filtered_counts = quality_guard.get("filtered_counts")
             excluded_by_price.append({
                 "symbol": "",
-                "name": "추천 품질 가드",
+                "name": self._ENTRY_GATE_LABELS.get(category, "추천 품질 가드"),
                 "last_price": 0,
                 "max_affordable": round(max_affordable_per_share, 0),
-                "reason": f"추천/훈련 검증 품질이 약해 신규 진입을 차단했습니다. {guard_reason}",
+                "reason": (f"추천/훈련 검증 품질이 약해 신규 진입을 차단했습니다. {guard_reason}"
+                           if category in ("", "quality") else f"신규 진입 차단: {guard_reason}"),
+                "block_category": category,
+                "block_reason": guard_reason,
+                "filtered_counts": dict(filtered_counts) if isinstance(filtered_counts, dict) else {},
             })
             return {
                 "effective_seed": round(effective_seed, 2),
@@ -7378,6 +7861,7 @@ class DomesticDaytradeEngine:
                 "candidates": rows,
                 "excluded_by_price": excluded_by_price,
                 "recommendation": recommendation,
+                "quality_guard": quality_guard,
             }
         for item in valid:
             symbol = item.get("symbol", "")
@@ -7494,6 +7978,7 @@ class DomesticDaytradeEngine:
             "portfolio": portfolio,
             "recommendation": recommendation,
             "paper_exploration": paper_exploration,
+            "quality_guard": quality_guard,
         }
 
     def auto_cycle(self, requested_seed=0, force_recommend=False, market="KS", user_id=""):
@@ -7698,13 +8183,20 @@ class DomesticDaytradeEngine:
                 })
 
         daily_loss = self.daily_loss_status(requested_seed=effective_seed, market="US")
+        try:
+            entry_block = self._entry_block_from(excluded_by_price)
+        except Exception as exc:
+            entry_block = None
+            self._append_runtime_log("warning", f"진입 차단 사유 표시 실패 (US): {str(exc)[:120]}", dedup_sec=3600)
         message = f"미국 주식 자동 점검 완료. 후보 {len(candidate_rows)}개를 점검했습니다."
         if executed_count > 0:
             message = f"미국 주식 자동순환으로 {executed_count}건의 주문을 실행했습니다."
+        elif len(candidate_rows) == 0 and entry_block:
+            message = f"신규 진입 차단: {entry_block['reason']}"
         elif daily_loss.get("halt_new_buys"):
             message = "일일 손실 제한에 도달해 미장 신규 단타 진입을 차단했습니다."
 
-        return {
+        payload = {
             "executed": executed_count > 0,
             "executed_count": executed_count,
             "message": message,
@@ -7717,6 +8209,15 @@ class DomesticDaytradeEngine:
             "max_affordable_per_share": max_affordable,
             "max_symbols": candidate_payload.get("max_symbols", self._auto_max_symbols(market="US")),
         }
+        if entry_block:
+            # Display only: a failure here must not drop the results above.
+            try:
+                payload["entry_block"] = entry_block
+                if executed_count == 0:
+                    payload["wait_summary"] = self._entry_block_wait_summary(entry_block, results, market="US")
+            except Exception as exc:
+                self._append_runtime_log("warning", f"진입 차단 사유 표시 실패 (US): {str(exc)[:120]}", dedup_sec=3600)
+        return payload
 
     def us_execute_exit_watch(self, requested_seed=0, market="US"):
         """미장 활성 포지션에 대해 자동청산 감시 실행 (신규 매수 없음)"""
