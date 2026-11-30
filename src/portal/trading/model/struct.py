@@ -3155,12 +3155,25 @@ class Struct:
                         and now_ts - float(state.get("ks_archive_try_ts", 0) or 0) >= 300):
                     state["ks_archive_try_ts"] = now_ts
                     def archive_minutes():
+                        etf_day = ""
                         try:
                             result = self.daytrade_engine.archive_ks_minute_bars()
                             if result.get("status") in ("saved", "done"):
-                                state["ks_archive_day"] = result.get("day")
+                                etf_day = result.get("day")
                         except Exception:
                             pass
+                        # Same thread, after the ETF pass: today's discovery
+                        # universe and leaderboard (OFF -> "off", no calls).
+                        universe_done = False
+                        try:
+                            universe = self.daytrade_engine.archive_ks_universe_minute_bars()
+                            state["ks_universe_archive_result"] = {
+                                key: universe.get(key) for key in ("status", "day", "saved", "added", "failed", "remaining") if key in universe}
+                            universe_done = universe.get("status") in self.daytrade_engine._KS_UNIVERSE_TERMINAL
+                        except Exception as exc:
+                            state["ks_universe_archive_result"] = {"status": "error", "message": str(exc)[:200]}
+                        if etf_day and universe_done:
+                            state["ks_archive_day"] = etf_day
                     state["ks_archive_thread"] = threading.Thread(target=self._account_worker_target(archive_minutes), daemon=True, name="stock8-ks-minute-archive")
                     state["ks_archive_thread"].start()
                 maintenance_enabled = self._background_maintenance_enabled()

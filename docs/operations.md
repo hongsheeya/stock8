@@ -22,6 +22,8 @@
 - 타임아웃 후에는 산출물·서버 로그를 먼저 확인하고 중복 재훈련 요청을 피합니다. 작업 ID/진행 조회 방식으로 바꾸는 것은 미완료 개선 항목입니다.
 - 자동 생성 개별 `optimization-report.md`와 전체 추천 JSON은 서로 다른 범위입니다.
 - 후보 0개 통과는 학습 파일 미생성과 다릅니다. 진입 기준을 낮추거나 실제 주문을 보내는 방식으로 학습 성공을 증명하지 않습니다.
+- 지난 추천은 `data/{paper|live}/daytrade[/<계좌 범위>]/{ks|us}/recommendation_history/YYYY-MM-DD.jsonl`에 남습니다. 저장마다 한 줄(`kind: recommendation`: 시드·가격 상한·leaderboard 핵심 지표·`quality_issues`·`trade_ready`), 진입 관문 결과가 바뀔 때 한 줄(`kind: entry_gate`)입니다. 기본 60일·100MB(`daytrade_recommendation_history_days`, `daytrade_recommendation_history_max_mb`), 하루 파일 5MB 상한. 기록 실패는 추천·주문에 영향이 없고 런타임 로그에만 남습니다.
+- KS 장 마감 뒤 15:40~17:00, 그날의 탐색 유니버스와 leaderboard 종목 1분봉을 `ks_minute_archive/universe/YYYY-MM-DD.json`에 보관합니다(ETF 7종 아카이브와 같은 형식, 이미 ETF 아카이브에 있는 종목은 건너뜀). PAPER 워커만 기본으로 하며, 국장 단타 자동매매가 OFF면 아무것도 하지 않습니다. 5분마다 최대 3종목, 실패 종목은 `failures`에 기록(3회 후 중단)하고 빈 봉으로 저장하지 않습니다. 기본 90일·400MB·하루 40종목(`daytrade_ks_universe_archive_days`, `_max_mb`, `_max_symbols`), 끄기는 `daytrade_ks_universe_archive_enabled=false`. LIVE에는 붙이지 않았습니다(실주문과 KIS 한도를 나눠 쓰므로). PAPER가 같은 KIS 탐색 유니버스를 보관합니다.
 
 ## 손익 조회가 느릴 때
 
@@ -41,6 +43,16 @@ RUNNING은 워커 생존 표시입니다. 다음 조건을 순서대로 분리�
 4. 주문가능 현금, 미체결 점유, 무한매수 확보금, 요청 시드.
 5. 후보 데이터 최신성, 품질 기준, 실제 진입 신호.
 6. 브로커 접수와 체결 결과 — 화면 신호를 체결로 표시하지 않음.
+
+런타임 로그 "단타 신규 진입 차단 (KS|US): …"의 사유는 후보 목록을 비운 단계를 가리킵니다(11-30부터). 로그 `meta`와 자동순환 결과의 `entry_block`에 `block_category`, `block_reason`, `filtered_counts`(추천 수·잠김·전략 제한·레짐 제외·남은 후보·품질 통과)가 들어 있습니다. 표시·기록 전용이며 진입 판단은 바꾸지 않습니다.
+
+| `block_category` | 뜻 | 확인할 것 |
+|---|---|---|
+| `lock` | 추천 종목이 모두 잠김 (LIVE는 잠금 목록에 없는 종목을 잠긴 것으로 봄) | 잠금 해제는 사용자가 직접 결정 |
+| `strategy` | 잠금은 풀렸지만 실거래 미지원 전략뿐 | 전략 `live_supported` |
+| `regime` | 시장 레짐 정책이 남은 후보를 모두 제외 | `market_regime` |
+| `quality` | 남은 후보 중 품질 기준 통과(`trade_ready`)가 없음 | 1순위 후보의 `quality_issues` |
+| `no_candidates` | 학습 결과에 후보가 없음 | 추천 `errors`, `fallback_reason` |
 
 보호된 종목이나 무한매수 자산을 단타 재원으로 임의 매도하지 않습니다. 조회 실패와 현금 0을 구분해야 하며, 불완전한 주문 조회 후 중복 주문을 보내면 안 됩니다.
 
