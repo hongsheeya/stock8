@@ -356,6 +356,7 @@ export class Component implements OnInit, OnDestroy {
     public entryBlockTitle(category: any): string {
         switch (String(category || '')) {
             case 'lock': return '종목 잠금으로 신규 진입 후보가 없습니다';
+            case 'policy_unavailable': return '주문 정책을 읽지 못해 신규 진입 후보가 없습니다';
             case 'strategy': return '실거래 허용 전략 후보가 없습니다';
             case 'regime': return '시장 레짐 때문에 신규 진입을 보류했습니다';
             case 'quality': return '추천 후보가 품질 기준에 미달합니다';

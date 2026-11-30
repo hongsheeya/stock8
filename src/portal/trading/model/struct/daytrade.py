@@ -1396,8 +1396,14 @@ class Daytrade:
                     state["last_key"][root] = (dedup_key, _time.time())
                 today = now.strftime("%Y-%m-%d")
                 if state["pruned_day"].get(root) != today:
-                    state["pruned_day"][root] = today
-                    self._prune_recommendation_history(root, now)
+                    # The line is already written: a failed clean-up is
+                    # reported but does not turn the write into a failure,
+                    # and is retried on the next write.
+                    try:
+                        self._prune_recommendation_history(root, now)
+                        state["pruned_day"][root] = today
+                    except Exception as exc:
+                        self._note_recommendation_history_error(exc)
             return True
         except Exception as exc:
             self._note_recommendation_history_error(exc)
