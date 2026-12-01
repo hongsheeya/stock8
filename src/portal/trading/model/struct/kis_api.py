@@ -72,12 +72,69 @@ _VERIFIED_ORDER_PATHS = ("/uapi/domestic-stock/v1/trading/order-cash", "/uapi/ov
 _VERIFIED_BUY_TR_IDS = ("TTTC0012U", "VTTC0012U", "TTTT1002U", "VTTT1002U", "TTTT3014U", "VTTT3014U")
 
 
+_GATEWAY_DEFAULT_STATE = {'last': 0, 'blocked_until': 0}
+# Torn state files seen by this process: {path: count}. Kept in sys so a
+# re-executed module still knows it already warned.
+_GATEWAY_RESETS = sys.__dict__.setdefault('_stock8_kis_gateway_resets', {})
+
+
+def _gateway_state(raw, path=''):
+    """Parse the shared gateway state file.
+
+    11-30 22:09 the PC went down mid-write and left this file full of NUL
+    bytes; json.loads then failed before every PAPER request, so no KIS call
+    went out until the file was deleted by hand (12-01 10:3x) and the budget
+    read as 0. A torn file is only timing metadata: start from the empty
+    state (throttling applies again from this call on) and say so once.
+
+    Only NUL padding at the end is ignored: a NUL inside the text could glue
+    digits into a far-future timestamp ("17645\\x0012" -> 1764512), so it
+    counts as damage. Values are clamped the same way: "last" is never in
+    the future (also after the clock was set back) and "blocked_until" never
+    more than 10 s ahead (the longest cooldown this module sets is 5 s), so
+    no stored value can stall every call the way the torn file did."""
+    default = dict(_GATEWAY_DEFAULT_STATE)
+    body = (raw or b'').strip()
+    if not body:
+        return default  # a fresh file: nothing written yet
+    text = body.rstrip(b'\x00').strip()
+    state = None
+    if text and b'\x00' not in text:
+        try:
+            state = json.loads(text.decode())
+        except (ValueError, UnicodeDecodeError):
+            state = None
+    if not isinstance(state, dict):
+        count = _GATEWAY_RESETS.get(path, 0) + 1
+        _GATEWAY_RESETS[path] = count
+        if count == 1:
+            try:
+                sys.stderr.write(f'[stock8] KIS 호출 간격 상태 파일이 손상되어 초기화합니다: {os.path.basename(path)[:12]}…\n')
+            except Exception:
+                pass
+        return default
+    now = time.time()
+    limits = {'last': now, 'blocked_until': now + 10.0}
+    for key in default:
+        try:
+            value = float(state.get(key) or 0)
+        except (TypeError, ValueError):
+            value = 0.0
+        if value != value or abs(value) == float('inf'):
+            value = 0.0
+        state[key] = max(0.0, min(value, limits[key]))
+    return state
+
+
 @contextmanager
 def _shared_paper_gateway(scope, deadline=None):
     """One OS lock per host/app key, shared by server and audit processes.
 
     Only a digest and timing metadata touch disk; never credentials or replies.
-    Lock/storage failures fail closed rather than bypassing request throttling.
+    Lock and I/O failures (lock timeout, open/write errors) fail closed
+    rather than bypassing request throttling. Damaged *contents* are reset by
+    _gateway_state: they are only timing metadata, and failing on them
+    stopped every PAPER call on 11-30/12-01.
     """
     deadline = deadline if deadline is not None else time.monotonic() + 45
     directory = os.path.join(tempfile.gettempdir(), 'stock8-kis-rate-v1')
@@ -106,7 +163,7 @@ def _shared_paper_gateway(scope, deadline=None):
                     time.sleep(0.025)
             handle.seek(1)
             raw = handle.read()
-            state = json.loads(raw.decode()) if raw.strip() else {'last': 0, 'blocked_until': 0}
+            state = _gateway_state(raw, path)
             yield state
             handle.seek(1)
             handle.truncate()
