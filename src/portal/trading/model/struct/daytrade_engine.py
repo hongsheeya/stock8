@@ -1665,6 +1665,15 @@ class DomesticDaytradeEngine:
         rules = self._RULE_STRATEGIES["US" if self._is_us_market(market) else "KS"]
         return bool(paused) and rules <= paused
 
+    @staticmethod
+    def _mask_cash_error(text):
+        """Exception text reaches the runtime log, the cycle message and
+        /report: hide local paths (an OSError on the gateway lock file names
+        C:\\Users\\<name>\\...) and any 8+ digit run (account numbers)."""
+        import re as _re
+        text = _re.sub(r"[A-Za-z]:[\\/][^\s'\"]*", "<경로>", str(text or ""))
+        return _re.sub(r"\d{8,}", "****", text)
+
     def _cash_read_block(self, candidate_payload, market="KS"):
         """Stop message when the budget is 0 because the KIS cash reads failed
         (not because the account has no cash), else "". 12-01 PAPER: every
@@ -3965,7 +3974,7 @@ class DomesticDaytradeEngine:
             "holdings": domestic_holdings,
             "holdings_ok": holdings_ok,
             "cash_ok": cash_ok,
-            "cash_error": "" if cash_ok else ("; ".join(cash_errors) or "잔고 조회 실패")[:240],
+            "cash_error": "" if cash_ok else self._mask_cash_error("; ".join(cash_errors) or "잔고 조회 실패")[:240],
             "usd_krw": usd_krw,
             "same_day_sell_krw": same_day_sell_krw,
             "same_day_buy_krw": same_day_buy_krw,
