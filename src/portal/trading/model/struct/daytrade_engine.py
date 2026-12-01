@@ -874,6 +874,19 @@ class DomesticDaytradeEngine:
         except Exception as exc:
             return {**view, "reason": f"지수 {proxy} 시세 조회 실패: {exc}"}
         bars = list((session or {}).get("bars", []) or [])
+        # 11-09 11:59, 11-27 13:05, 12-01 12:37 PAPER: the index minute
+        # dataset failed (12-01 log: "069500 라이브 분봉 fallback: 069500.KS의
+        # 분봉 데이터를 찾을 수 없습니다.") and _latest_snapshot fell back to a
+        # one-bar session whose "vwap" is max(previous close, open, state
+        # anchor, price at that moment). On an up day that is the price when
+        # the fallback was built; the session is reused for up to 180 s with
+        # only the price refreshed, so the first small dip read "VWAP 아래"
+        # and 122630 was sold while the real 5-minute close was +3.80% over a
+        # VWAP of 74,702. There is no VWAP here: no trend and no VWAP
+        # reversal. The ETF's own stop-loss and the close flatten still run.
+        if (session or {}).get("fallback") or (bar or {}).get("intraday_unavailable") \
+                or any((row or {}).get("intraday_unavailable") for row in bars):
+            return self._regime_fallback_view(view, proxy, bar or {}, params)
         today = self._regime_trend_clock(market)[0]
         if not bars or str((session or {}).get("date", ""))[:10] != today:
             return {**view, "reason": f"지수 {proxy} 오늘 분봉 미수신"}
@@ -910,6 +923,29 @@ class DomesticDaytradeEngine:
                 "gap_pct": gap_pct,
                 "proxy_close": close, "proxy_vwap": round(vwap, 4), "proxy_open": day_open,
                 "reason": f"지수 {proxy} {move:+.2f}% · VWAP {'아래' if below else '위'}"}
+
+    def _regime_fallback_view(self, view, proxy, bar, params):
+        """The index view on a fallback snapshot (no minute bars).
+
+        vwap mode: no call at all. open mode: its exit needs only the day
+        open and the price, and both are real when the KIS quote answered
+        (quote_open > 0 and a live quote source; a stale or state-only price
+        holds). Judged on the live price, it can only end a hold: trend stays
+        False and stale True, so it never opens one."""
+        hold = {**view, "fallback": True,
+                "reason": f"지수 {proxy} 분봉 미수신(현재가 대체) — VWAP 판정 보류 (손절·장마감 정리만)"}
+        if params.get("exit_mode") != "open":
+            return hold
+        day_open = self._safe_float(bar.get("quote_open", 0), 0)
+        close = self._safe_float(bar.get("close", 0), 0)
+        if day_open <= 0 or close <= 0 or str(bar.get("price_source", "") or "") not in ("kis_domestic_quote", "kis_overseas_quote"):
+            return {**hold, "reason": f"지수 {proxy} 분봉·시세 미확인(대체) — 시가 복귀 판정 보류 (손절·장마감 정리만)"}
+        move = (close / day_open - 1) * 100
+        reversed_ = move > 0 if view["side"] == "BEAR" else move < 0
+        return {**view, "ok": True, "trend": False, "reversed": reversed_, "stale": True, "fallback": True,
+                "move_pct": round(move, 3), "gap_pct": None, "proxy_close": close, "proxy_vwap": 0.0,
+                "proxy_open": day_open,
+                "reason": f"지수 {proxy} {move:+.2f}% · 시가 기준(현재가 대체, VWAP 미확인)"}
 
     def _regime_trend_exit(self, symbol, current_price, avg_price, view=None, market=None):
         """Exit of the trend hold: -stop_pct, or the index back across its VWAP."""
@@ -8471,6 +8507,10 @@ class DomesticDaytradeEngine:
                 "volume": 0,
                 "vwap": 0.0 if self._is_us_market(market) else anchor_price,
                 "open_price": quote_open if quote_open > 0 else anchor_price,
+                # The broker's own day open (0 when the quote had none): open
+                # and open_price above fall back to the anchor, so readers
+                # that need the real open read this.
+                "quote_open": quote_open,
                 "volume_above_ratio": 0.5,
                 "volume_below_ratio": 0.5,
                 "gap_from_open_pct": round(gap_pct, 4),
