@@ -72,6 +72,47 @@ _VERIFIED_ORDER_PATHS = ("/uapi/domestic-stock/v1/trading/order-cash", "/uapi/ov
 _VERIFIED_BUY_TR_IDS = ("TTTC0012U", "VTTC0012U", "TTTT1002U", "VTTT1002U", "TTTT3014U", "VTTT3014U")
 
 
+_GATEWAY_DEFAULT_STATE = {'last': 0, 'blocked_until': 0}
+# Torn state files seen by this process: {path: count}. Kept in sys so a
+# re-executed module still knows it already warned.
+_GATEWAY_RESETS = sys.__dict__.setdefault('_stock8_kis_gateway_resets', {})
+
+
+def _gateway_state(raw, path=''):
+    """Parse the shared gateway state file.
+
+    11-30 22:09 the PC went down mid-write and left this file full of NUL
+    bytes; json.loads then failed before every PAPER request, so no KIS call
+    went out until the file was deleted by hand (12-01 10:3x) and the budget
+    read as 0. A torn file is only timing metadata: start from the empty
+    state (throttling applies again from this call on) and say so once."""
+    default = dict(_GATEWAY_DEFAULT_STATE)
+    text = (raw or b'').replace(b'\x00', b'').strip()
+    state = None
+    if text:
+        try:
+            state = json.loads(text.decode())
+        except (ValueError, UnicodeDecodeError):
+            state = None
+    elif not (raw or b'').strip():
+        return default  # a fresh file: nothing written yet
+    if not isinstance(state, dict):
+        count = _GATEWAY_RESETS.get(path, 0) + 1
+        _GATEWAY_RESETS[path] = count
+        if count == 1:
+            try:
+                sys.stderr.write(f'[stock8] KIS 호출 간격 상태 파일이 손상되어 초기화합니다: {os.path.basename(path)[:12]}…\n')
+            except Exception:
+                pass
+        return default
+    for key in default:
+        try:
+            state[key] = float(state.get(key) or 0)
+        except (TypeError, ValueError):
+            state[key] = 0.0
+    return state
+
+
 @contextmanager
 def _shared_paper_gateway(scope, deadline=None):
     """One OS lock per host/app key, shared by server and audit processes.
@@ -106,7 +147,7 @@ def _shared_paper_gateway(scope, deadline=None):
                     time.sleep(0.025)
             handle.seek(1)
             raw = handle.read()
-            state = json.loads(raw.decode()) if raw.strip() else {'last': 0, 'blocked_until': 0}
+            state = _gateway_state(raw, path)
             yield state
             handle.seek(1)
             handle.truncate()
