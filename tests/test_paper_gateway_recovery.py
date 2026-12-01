@@ -42,9 +42,31 @@ class GatewayStateTests(unittest.TestCase):
         self.assertEqual(kis_api._GATEWAY_RESETS, {"p2": 1, "p3": 1})
 
     def test_valid_state_is_kept(self):
-        state = kis_api._gateway_state(b'{"last": 1796039998.9, "blocked_until": 0}', "p4")
-        self.assertEqual(state, {"last": 1796039998.9, "blocked_until": 0.0})
+        with patch.object(kis_api.time, "time", return_value=1796040000.0):
+            state = kis_api._gateway_state(b'{"last": 1796039998.9, "blocked_until": 1796040003.0}', "p4")
+        self.assertEqual(state, {"last": 1796039998.9, "blocked_until": 1796040003.0})
         self.assertEqual(kis_api._GATEWAY_RESETS, {})
+
+    def test_nul_inside_the_text_is_damage_not_glued_digits(self):
+        # Removing the NUL would read 1764508145\x0012 as 176450814512 and
+        # stall every call until that time, the same symptom as 11-30.
+        raw = b' {"last": 0, "blocked_until": 1764508145\x0012}'
+        self.assertEqual(kis_api._gateway_state(raw, "p7"), {"last": 0, "blocked_until": 0})
+        self.assertEqual(kis_api._GATEWAY_RESETS.get("p7"), 1)
+
+    def test_trailing_nul_padding_after_valid_json_is_ignored(self):
+        with patch.object(kis_api.time, "time", return_value=2000.0):
+            state = kis_api._gateway_state(b'{"last": 1999.0, "blocked_until": 0}' + b"\x00" * 8, "p8")
+        self.assertEqual(state, {"last": 1999.0, "blocked_until": 0.0})
+        self.assertEqual(kis_api._GATEWAY_RESETS, {})
+
+    def test_future_or_infinite_values_cannot_stall_calls(self):
+        with patch.object(kis_api.time, "time", return_value=1000.0):
+            future = kis_api._gateway_state(b'{"last": 99999.0, "blocked_until": 5000.0}', "p9")
+            infinite = kis_api._gateway_state(b'{"last": Infinity, "blocked_until": 1e999}', "p10")
+        # last never ahead of now (clock set back); cooldown at most 10 s.
+        self.assertEqual(future, {"last": 1000.0, "blocked_until": 1010.0})
+        self.assertEqual(infinite, {"last": 0.0, "blocked_until": 0.0})
 
     def test_fresh_or_blank_file_is_not_reported(self):
         self.assertEqual(kis_api._gateway_state(b"", "p5"), {"last": 0, "blocked_until": 0})
@@ -159,6 +181,57 @@ class CashBlockMessageTests(unittest.TestCase):
         self.assertEqual(engine._cash_read_block({"cash_ok": True}, "KS"), "")
         self.assertEqual(engine._cash_read_block({}, "US"), "")
         self.assertEqual(engine._cash_read_block(None, "KS"), "")
+
+    def test_error_text_hides_paths_and_account_like_digits(self):
+        engine, _ = _engine_with_state({}, [])
+        masked = engine._mask_cash_error(
+            r"국내 잔고: PermissionError [Errno 13] C:\Users\someone\AppData\Local\Temp\stock8-kis-rate-v1\ab.lock CANO=12345678")
+        self.assertNotIn("someone", masked)
+        self.assertNotIn("12345678", masked)
+        self.assertIn("<경로>", masked)
+
+
+class CycleDecisionTests(unittest.TestCase):
+    """The cash-read stop only renames the existing 'no seed' stop."""
+
+    def _engine(self, payload):
+        engine, _ = _engine_with_state({}, [])
+        engine._hard_locked = lambda: False
+        engine.auto_enabled = lambda market="KS": True
+        engine._daytrade_market_open = lambda market="KS": True
+        engine._us_market_open = lambda: True
+        engine._us_premarket_open = lambda: False
+        engine.auto_candidates = lambda **_kw: dict(payload)
+        engine.shared_budget_status = lambda **_kw: {}
+        engine.daily_loss_status = lambda **_kw: {}
+        logs = []
+        engine._append_runtime_log = lambda level, message, **kw: logs.append(message)
+
+        def no_order(*_a, **_k):
+            raise AssertionError("no order may be sent")
+        engine.execute_live = no_order
+        engine._submit_order = no_order
+        return engine, logs
+
+    def test_ks_failed_cash_read_with_zero_seed_sends_nothing(self):
+        engine, logs = self._engine({"cash_ok": False, "cash_error": "주문가능금액: ValueError",
+                                     "effective_seed": 0, "remaining_seed_krw": 0, "candidates": []})
+        result = engine.kr_auto_cycle(requested_seed=5000000)
+        self.assertIs(result["executed"], False)
+        self.assertIn("잔고를 읽지 못해", result["message"])
+        self.assertTrue(any(m.startswith("단타 신규 진입 차단 (KS): 잔고 조회 실패") for m in logs))
+
+    def test_ks_answered_zero_seed_keeps_the_old_message(self):
+        engine, _logs = self._engine({"cash_ok": True, "effective_seed": 0, "remaining_seed_krw": 0, "candidates": []})
+        result = engine.kr_auto_cycle(requested_seed=5000000)
+        self.assertEqual(result["message"], "단타에 사용할 수 있는 여유 시드가 없습니다.")
+
+    def test_us_failed_krw_read_does_not_block_a_funded_cycle(self):
+        engine, logs = self._engine({"cash_ok": False, "cash_error": "국내 잔고: ValueError",
+                                     "effective_seed": 1000000, "remaining_seed_krw": 1000000, "candidates": []})
+        result = engine.us_auto_cycle(requested_seed=1000000)
+        self.assertNotIn("잔고를 읽지 못해", str(result.get("message", "")))
+        self.assertFalse(any("잔고 조회 실패" in m for m in logs))
 
 
 if __name__ == "__main__":
