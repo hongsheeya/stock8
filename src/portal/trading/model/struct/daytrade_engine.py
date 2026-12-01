@@ -3421,7 +3421,7 @@ class DomesticDaytradeEngine:
                 if ts_dt is not None and (kst_now - ts_dt).total_seconds() < dedup_sec:
                     return
 
-            raw_logs.append({
+            entry = {
                 "timestamp": self._timestamp(),
                 "level": level,
                 "message": message,
@@ -3429,9 +3429,63 @@ class DomesticDaytradeEngine:
                 "market": market_key,
                 "strategy_id": self.strategy._normalize_strategy(strategy_id),
                 "meta": meta or {},
-            })
+            }
+            raw_logs.append(entry)
             fs.makedirs(self._data_root())
             fs.write.json(runtime_path, raw_logs)
+            self._archive_runtime_log(fs, entry, market_key)
+
+    # 12-01: runtime_logs_*.json keeps the last 300 entries, about 2.5 hours of
+    # a PAPER session, so the direction-trend entries missed around 09:30 on
+    # 11-26 and 11-30 could not be traced (per-ETF HOLD reasons, how long each
+    # auto cycle and its retraining took). Every entry is also appended to
+    # runtime_log_history/<ks|us>-YYYY-MM-DD.jsonl. Logging only: a failure
+    # here never reaches the caller (often the order path).
+    _RUNTIME_LOG_HISTORY_DIR = "runtime_log_history"
+    _RUNTIME_LOG_HISTORY_MAX_FILE_BYTES = 20 * 1024 * 1024
+    _RUNTIME_LOG_HISTORY_STATE = sys.__dict__.setdefault("_stock8_runtime_log_history", {})
+
+    def _runtime_log_history_days(self):
+        days = self._safe_int(self._config("daytrade_runtime_log_history_days", "30"), 30)
+        return max(1, min(365, days))
+
+    def _archive_runtime_log(self, fs, entry, market_key):
+        state = self._RUNTIME_LOG_HISTORY_STATE
+        error_key = ("last_error", f"{self._data_root()}|{market_key}")
+        try:
+            now = self._now()
+            day = now.strftime("%Y-%m-%d")
+            root = fs.abspath(f"{self._data_root()}/{self._RUNTIME_LOG_HISTORY_DIR}")
+            os.makedirs(root, exist_ok=True)
+            path = os.path.join(root, f"{str(market_key or 'KS').lower()}-{day}.jsonl")
+            if os.path.exists(path) and os.path.getsize(path) >= self._RUNTIME_LOG_HISTORY_MAX_FILE_BYTES:
+                raise RuntimeError(f"오늘 실행 로그 보관 파일 상한({self._RUNTIME_LOG_HISTORY_MAX_FILE_BYTES // (1024 * 1024)}MB) 도달: {os.path.basename(path)}")
+            with open(path, "a", encoding="utf-8") as handle:
+                handle.write(json.dumps(entry, ensure_ascii=False, default=str) + "\n")
+            # A recovered archive reports the next failure again.
+            state.pop(error_key, None)
+            if state.get(("pruned", root)) != day:
+                # Once a day; a file that could not be removed waits for tomorrow.
+                state[("pruned", root)] = day
+                self._prune_runtime_log_history(root, now)
+        except Exception as exc:
+            message = f"{type(exc).__name__}: {str(exc)[:200]}"
+            if state.get(error_key) != message:
+                state[error_key] = message
+                try:
+                    sys.stderr.write(f"[stock8] 실행 로그 보관 실패: {message}\n")
+                except Exception:
+                    pass
+
+    def _prune_runtime_log_history(self, root, now):
+        cutoff = (now - datetime.timedelta(days=self._runtime_log_history_days())).strftime("%Y-%m-%d")
+        for name in os.listdir(root):
+            prefix, _sep, rest = name.partition("-")
+            if prefix in ("ks", "us") and rest.endswith(".jsonl") and len(rest) == 16 and rest[:10] < cutoff:
+                try:
+                    os.remove(os.path.join(root, name))
+                except OSError:
+                    continue
 
     def _chunk_qty(self, budget, price):
         budget = self._safe_float(budget, 0)
