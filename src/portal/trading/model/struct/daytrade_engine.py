@@ -1665,6 +1665,33 @@ class DomesticDaytradeEngine:
         rules = self._RULE_STRATEGIES["US" if self._is_us_market(market) else "KS"]
         return bool(paused) and rules <= paused
 
+    @staticmethod
+    def _mask_cash_error(text):
+        """Exception text reaches the runtime log, the cycle message and
+        /report: hide local paths (an OSError on the gateway lock file names
+        C:\\Users\\<name>\\...) and any 8+ digit run (account numbers)."""
+        import re as _re
+        text = _re.sub(r"[A-Za-z]:[\\/][^\s'\"]*", "<경로>", str(text or ""))
+        return _re.sub(r"\d{8,}", "****", text)
+
+    def _cash_read_block(self, candidate_payload, market="KS"):
+        """Stop message when the budget is 0 because the KIS cash reads failed
+        (not because the account has no cash), else "". 12-01 PAPER: every
+        KIS call failed from 22:24 the night before and the cycle quietly
+        said "no free seed"; this names the failure in the runtime log with
+        the same "단타 신규 진입 차단" prefix the daily report reads."""
+        payload = candidate_payload if isinstance(candidate_payload, dict) else {}
+        if payload.get("cash_ok", True) is not False:
+            return ""
+        detail = str(payload.get("cash_error", "") or "").strip()[:160]
+        message = "잔고 조회 실패로 신규 진입 중단" + (f" ({detail})" if detail else "")
+        try:
+            self._append_runtime_log("warning", f"단타 신규 진입 차단 ({market}): {message}",
+                                     market=market, dedup_sec=300)
+        except Exception:
+            pass
+        return f"증권사 잔고를 읽지 못해 신규 진입을 멈췄습니다. {message}"
+
     def _without_paused_entries(self, rows, market="KS"):
         """Drop new-entry candidates of strategies paused by
         daytrade_paused_entry_strategies (comma separated ids). Held positions
@@ -3783,7 +3810,7 @@ class DomesticDaytradeEngine:
         # for the account for two minutes; entries from before holdings_ok
         # existed are refetched.
         if cached and "holdings_ok" in cached:
-            ttl = _CACHE_TTL if cached.get("holdings_ok") else 15.0
+            ttl = _CACHE_TTL if cached.get("holdings_ok") and cached.get("cash_ok", True) else 15.0
             if (now - cached_ts) < ttl:
                 return cached
 
@@ -3809,6 +3836,12 @@ class DomesticDaytradeEngine:
         # True only when the domestic balance call itself answered. An empty
         # list after a failed call means "unknown", never "holds nothing".
         holdings_ok = False
+        # True when either cash read (orderable amount or domestic balance)
+        # answered. 12-01: both failed all morning (torn gateway state file)
+        # and the budget silently read as ₩0 ("no free seed"); a failed read
+        # is now named as such. Entries stay blocked either way.
+        cash_ok = False
+        cash_errors = []
         source = "manual"
         total_asset_source = "fallback"
         # 1순위: 주문가능금액 조회 (TTTC8908R) → 실제 매수 가능액(당일매도 재사용 포함)
@@ -3819,8 +3852,11 @@ class DomesticDaytradeEngine:
             if domestic.get("ok"):
                 withdrawable_krw = self._safe_float(domestic.get("amount", 0), 0)
                 source = f"buying_power:{domestic.get('source', 'ord_psbl_cash')}"
-        except Exception:
-            pass
+                cash_ok = True
+            else:
+                cash_errors.append("주문가능금액: " + str(domestic.get("message") or domestic.get("error") or "응답 실패")[:80])
+        except Exception as exc:
+            cash_errors.append(f"주문가능금액: {type(exc).__name__} {str(exc)[:80]}")
         # 2순위: 잔고조회는 당일 매수/매도 흐름 참고용으로만 사용한다.
         # 실주문 예산은 예수금총액이 아니라 현금최대가능 금액(TTTC8908R) 기준으로 계산한다.
         try:
@@ -3833,6 +3869,10 @@ class DomesticDaytradeEngine:
                 krw_balance = _krw
             domestic_holdings = domestic_bal.get("holdings", []) or []
             holdings_ok = isinstance(domestic_bal.get("holdings", []), list)
+            if holdings_ok:
+                cash_ok = True
+            else:
+                cash_errors.append("국내 잔고: 응답 형식 이상")
             holdings_eval_krw = round(sum(
                 self._safe_float(item.get("current_price", 0), 0) * self._safe_int(item.get("qty", 0), 0)
                 for item in domestic_holdings
@@ -3875,8 +3915,8 @@ class DomesticDaytradeEngine:
             if balance_withdrawable_krw > withdrawable_krw:
                 withdrawable_krw = balance_withdrawable_krw
                 source = "domestic_balance:inquire-balance"
-        except Exception:
-            pass
+        except Exception as exc:
+            cash_errors.append(f"국내 잔고: {type(exc).__name__} {str(exc)[:80]}")
         if deposit_krw <= 0 and withdrawable_krw > 0:
             deposit_krw = withdrawable_krw
         krw_balance = deposit_krw
@@ -3933,6 +3973,8 @@ class DomesticDaytradeEngine:
             "withdrawable_krw": withdrawable_krw,
             "holdings": domestic_holdings,
             "holdings_ok": holdings_ok,
+            "cash_ok": cash_ok,
+            "cash_error": "" if cash_ok else self._mask_cash_error("; ".join(cash_errors) or "잔고 조회 실패")[:240],
             "usd_krw": usd_krw,
             "same_day_sell_krw": same_day_sell_krw,
             "same_day_buy_krw": same_day_buy_krw,
@@ -4205,6 +4247,10 @@ class DomesticDaytradeEngine:
         per_symbol_seed_krw = round(min(remaining_seed_krw, slot_seed_limit_krw if slot_seed_limit_krw > 0 else remaining_seed_krw), 2) if remaining_seed_krw > 0 else 0.0
         return {
             "market": market_key,
+            # False when the latest KIS cash reads (this pass or the 15 s
+            # failure cache) both failed; a cache miss is not a failure.
+            "cash_ok": raw.get("cash_ok", True) is not False,
+            "cash_error": str(raw.get("cash_error", "") or "") if raw.get("cash_ok", True) is False else "",
             "cash_max_krw": round(tradable_cash_krw, 2),
             "withdrawable_krw": round(withdrawable_krw, 2),
             "krw_balance": round(krw_balance, 2),
@@ -4497,6 +4543,22 @@ class DomesticDaytradeEngine:
         tracked_position_count = self._safe_int(candidate_payload.get("position_count", 0), 0)
         excluded_by_price = candidate_payload.get("excluded_by_price", []) or []
         max_affordable = candidate_payload.get("max_affordable_per_share", 0)
+
+        # Only renames the "no seed" stop when the cash reads failed; the
+        # decision (no new entries this pass) is the one effective_seed <= 0
+        # already made.
+        cash_block = self._cash_read_block(candidate_payload, "KS") if effective_seed <= 0 else ""
+        if cash_block:
+            return {
+                "executed": False,
+                "message": cash_block,
+                "cash_ok": False,
+                "budget": self.shared_budget_status(requested_seed=requested_seed, market="KS", use_cache_only=True),
+                "results": [],
+                "candidates": candidate_payload.get("candidates", []),
+                "excluded_by_price": excluded_by_price,
+                "max_affordable_per_share": max_affordable,
+            }
 
         if effective_seed <= 0:
             return {
@@ -7845,6 +7907,8 @@ class DomesticDaytradeEngine:
                 "filtered_counts": dict(filtered_counts) if isinstance(filtered_counts, dict) else {},
             })
             return {
+                "cash_ok": seed_status.get("cash_ok", True) is not False,
+                "cash_error": str(seed_status.get("cash_error", "") or ""),
                 "effective_seed": round(effective_seed, 2),
                 "total_seed_krw": round(total_seed_krw, 2),
                 "used_seed_krw": round(used_seed_krw, 2),
@@ -7960,6 +8024,8 @@ class DomesticDaytradeEngine:
                 break
         
         return {
+            "cash_ok": seed_status.get("cash_ok", True) is not False,
+            "cash_error": str(seed_status.get("cash_error", "") or ""),
             "effective_seed": round(effective_seed, 2),
             "total_seed_krw": round(total_seed_krw, 2),
             "used_seed_krw": round(used_seed_krw, 2),
@@ -8027,6 +8093,20 @@ class DomesticDaytradeEngine:
         tracked_position_count = self._safe_int(candidate_payload.get("position_count", 0), 0)
         excluded_by_price = candidate_payload.get("excluded_by_price", []) or []
         max_affordable = candidate_payload.get("max_affordable_per_share", 0)
+
+        # US cash comes from the overseas orderable read; a failed KRW read
+        # only renames the stop when the seed is 0 anyway.
+        cash_block = self._cash_read_block(candidate_payload, "US") if effective_seed <= 0 else ""
+        if cash_block:
+            return {
+                "executed": False,
+                "message": cash_block,
+                "cash_ok": False,
+                "budget": self.shared_budget_status(requested_seed=requested_seed, market="US", use_cache_only=True),
+                "results": [],
+                "candidates": candidate_payload.get("candidates", []),
+                "excluded_by_price": excluded_by_price,
+            }
 
         if effective_seed <= 0:
             return {
