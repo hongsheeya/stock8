@@ -16,12 +16,17 @@ import uuid
 def gateway():
     source = Path(__file__).resolve().parents[1] / 'src/portal/trading/model/struct/kis_api.py'
     tree = ast.parse(source.read_text(encoding='utf-8-sig'))
-    helper = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == '_shared_paper_gateway')
+    # The gateway and its state parser (12-01: a torn state file resets
+    # instead of failing every call), with the globals the parser uses.
+    names = ('_GATEWAY_DEFAULT_STATE', '_GATEWAY_RESETS')
+    globals_ = [n for n in tree.body if isinstance(n, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id in names for t in n.targets)]
+    helpers = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in ('_gateway_state', '_shared_paper_gateway')]
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'KisApi')
     methods = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in ('_rate_limit_wait', '_apply_rate_limit_cooldown')]
-    ns = dict(os=os, tempfile=tempfile, hashlib=hashlib, json=json, time=time,
+    ns = dict(os=os, sys=__import__('sys'), tempfile=tempfile, hashlib=hashlib, json=json, time=time,
               contextmanager=contextmanager, PAPER_MODE=True, _REQUEST_OPTIONS=threading.local())
-    exec(compile(ast.Module(body=[helper] + methods, type_ignores=[]), str(source), 'exec'), ns)
+    exec(compile(ast.Module(body=globals_ + helpers + methods, type_ignores=[]), str(source), 'exec'), ns)
     return ns
 
 
