@@ -750,7 +750,22 @@ class Engine:
 
     def delete_trade(self, trade_id):
         """
-        개별 거래 삭제 — 삭제 후 사이클 통계(total_spent, total_qty, avg_price, current_round) 재계산
+        개별 거래 삭제 — 남은 원장이 사이클 보유를 설명할 때만 사이클 통계와 행 누적 칸을 다시 계산한다.
+
+        12-03: this used its own rebuild (BUY/SELL filled_amount without
+        commission, status or audit rows, no guard). On a cycle whose ledger
+        cannot explain the holding (LIVE SOXL #2: rows add up to 15 shares,
+        the broker holds 149) deleting one row set the cycle to the ledger
+        total, as the 11-28 sync rebuild did. It now uses
+        _recalculate_cycle_from_trades with the same quantity check:
+        - after the delete the ledger must add up to the cycle's quantity
+          before the delete (the row never reached it, e.g. a duplicate the
+          broker alignment already ignored) or to that quantity minus the
+          row's effect (it did);
+        - a COMPLETED cycle accepts only its own 0 shares, and the status is
+          never changed here, so a delete cannot reopen a cycle for orders.
+        Otherwise the row is still deleted, the cycle and the other rows are
+        kept, and the response says why.
         """
         trade_db = self._trade_db()
         cycle_db = self._cycle_db()
@@ -763,76 +778,46 @@ class Engine:
 
         # 거래 레코드 삭제
         trade_db.delete(id=trade_id)
+        if not cycle:
+            return {"deleted": True, "cycle_id": cycle_id, "recalculated": False}
 
-        # 사이클이 있으면 통계 재계산
-        if cycle:
-            remaining_trades = trade_db.rows(cycle_id=cycle_id, orderby="round", order="ASC")
+        try:
+            before_qty = int(float(cycle.get("total_qty", 0) or 0))
+        except Exception:
+            before_qty = None
+        accepted = {"cycle_before_delete": before_qty}
+        if str(cycle.get("status", "") or "").upper() != STATUS_COMPLETED and before_qty is not None:
+            accepted["cycle"] = before_qty - self._ledger_signed_qty(trade)
+        try:
+            recalc = self._recalculate_cycle_from_trades(cycle_id, accepted_qtys=accepted, keep_status=True)
+        except Exception as exc:
+            # The row is already gone; say so instead of answering 400.
+            recalc = {"recalculated": False, "reason": "recalculation_error", "error": str(exc)[:200]}
 
-            total_spent = 0.0
-            total_qty = 0
-            buy_round = 0
-
-            for t in remaining_trades:
-                action = t.get("action", "")
-                if action == "BUY":
-                    buy_round += 1
-                    total_qty += int(t.get("filled_qty", 0))
-                    total_spent += float(t.get("filled_amount", 0))
-                elif action == "SELL":
-                    total_qty -= int(t.get("filled_qty", 0))
-                    total_spent -= float(t.get("filled_amount", 0))
-
-            avg_price = (total_spent / total_qty) if total_qty > 0 else 0.0
-            total_investment = float(cycle.get("total_investment", 0))
-            remaining_investment = total_investment - total_spent
-
-            now = self._now()
-            cycle_db.update({
-                "current_round": buy_round,
-                "total_spent": round(total_spent, 4),
-                "total_qty": max(total_qty, 0),
-                "avg_price": round(avg_price, 6),
-                "remaining_investment": round(max(remaining_investment, 0), 4),
-                "updated": now,
-            }, id=cycle_id)
-
-            # 남은 trade의 round 번호 재정렬
-            new_round = 0
-            for t in remaining_trades:
-                if t.get("action") == "BUY":
-                    new_round += 1
-                # 각 trade의 round를 재설정
-                running_qty = 0
-                running_spent = 0.0
-                for prev_t in remaining_trades:
-                    if prev_t["id"] == t["id"]:
-                        break
-                    if prev_t.get("action") == "BUY":
-                        running_qty += int(prev_t.get("filled_qty", 0))
-                        running_spent += float(prev_t.get("filled_amount", 0))
-                    elif prev_t.get("action") == "SELL":
-                        running_qty -= int(prev_t.get("filled_qty", 0))
-
-                if t.get("action") == "BUY":
-                    running_qty += int(t.get("filled_qty", 0))
-                    running_spent += float(t.get("filled_amount", 0))
-
-                new_avg = (running_spent / running_qty) if running_qty > 0 else 0.0
-                update_data = {
-                    "round": new_round if t.get("action") == "BUY" else new_round,
-                    "avg_buy_price": round(new_avg, 6),
-                    "total_qty_after": max(running_qty, 0),
-                    "total_spent_after": round(running_spent, 4),
-                }
-                trade_db.update(update_data, id=t["id"])
-
-            symbol = cycle.get("symbol", "")
-            self._log_event(symbol, cycle_id, "TRADE_DELETE",
-                            message=f"거래 삭제됨 (ID: {trade_id[:8]}...), 통계 재계산 완료")
-
-            return {"deleted": True, "cycle_id": cycle_id, "recalculated": True}
-
-        return {"deleted": True, "cycle_id": cycle_id, "recalculated": False}
+        symbol = cycle.get("symbol", "")
+        held_text = f"{before_qty}주" if before_qty is not None else "확인 불가"
+        reason = recalc.get("reason", "")
+        if recalc.get("recalculated"):
+            message = "거래를 삭제하고 사이클 통계를 다시 계산했습니다."
+        elif reason == "ledger_qty_mismatch":
+            message = (f"거래는 삭제했지만, 남은 거래 기록의 합계({recalc.get('ledger_qty')}주)가 사이클 보유"
+                       f"({held_text})를 설명하지 못해 사이클 통계와 다른 거래의 누적 값은 그대로 두었습니다.")
+        elif reason == "ledger_incomplete":
+            message = ("거래는 삭제했지만, 남은 거래 기록에 그 시점 보유보다 많이 판 매도가 있어(과거 매수 기록 누락) "
+                       f"사이클 보유({held_text})를 설명하지 못합니다. 사이클 통계와 다른 거래의 누적 값은 그대로 두었습니다.")
+        elif reason == "recalculation_error":
+            message = f"거래는 삭제했지만 사이클 통계를 다시 계산하지 못했습니다: {recalc.get('error', '')}"
+        else:
+            message = "거래는 삭제했지만 사이클 통계는 다시 계산하지 않았습니다."
+        self._log_event(symbol, cycle_id, "TRADE_DELETE",
+                        message=f"거래 삭제됨 (ID: {str(trade_id)[:8]}...): {message}")
+        return {
+            "deleted": True,
+            "cycle_id": cycle_id,
+            "recalculated": bool(recalc.get("recalculated")),
+            "reason": recalc.get("reason", ""),
+            "message": message,
+        }
 
     def _ledger_signed_qty(self, row):
         """A cycle_trade row's effect on the ledger total, by the same rules as
@@ -891,7 +876,7 @@ class Engine:
             "local_cycle_qty": recalc.get("total_qty"),
         })
 
-    def _recalculate_cycle_from_trades(self, cycle_id, accepted_qtys=None):
+    def _recalculate_cycle_from_trades(self, cycle_id, accepted_qtys=None, keep_status=False):
         """Rebuild a cycle's totals and the rows' running columns from its ledger.
 
         accepted_qtys (from _recalc_accepted_qtys; None = no check): the ledger
@@ -901,7 +886,11 @@ class Engine:
         shares (broker and cycle: 149), never went below zero (so the oversold
         guard below stayed quiet), and the rebuild set the cycle to 15 shares and
         rewrote the 11/23 and 11/27 sells at a ledger-only average (33.04):
-        +10.41% instead of the -51% FireGate and the fill event recorded."""
+        +10.41% instead of the -51% FireGate and the fill event recorded.
+
+        keep_status: rebuild the numbers but leave the cycle's status alone
+        (delete_trade: removing a row by hand must never reopen a COMPLETED
+        cycle or move a PAUSED one, as its own rebuild never did)."""
         cycle_id = str(cycle_id or "").strip()
         if not cycle_id:
             return {"recalculated": False, "reason": "cycle_id_missing"}
@@ -1022,7 +1011,9 @@ class Engine:
                 "message": message,
             }
 
-        if accepted_qtys is not None and applied_rows > 0:
+        # An empty ledger is checked too (delete_trade can remove the last row);
+        # only the audit-rows-only case below keeps its own answer.
+        if accepted_qtys is not None and (applied_rows > 0 or audit_only_rows == 0):
             accepted = {}
             for name, value in dict(accepted_qtys or {}).items():
                 try:
@@ -1031,10 +1022,11 @@ class Engine:
                     accepted[name] = None
             readable = [value for value in accepted.values() if value is not None]
             if total_qty not in readable:
-                broker_text = "확인 불가" if accepted.get("broker") is None else f"{accepted['broker']}주"
-                cycle_text = "확인 불가" if accepted.get("cycle") is None else f"{accepted['cycle']}주"
-                message = (f"사이클 원장 불완전: 원장 합계 {total_qty}주가 브로커 보유 {broker_text}, "
-                           f"사이클 보유 {cycle_text} 어느 쪽과도 달라 재계산을 건너뜁니다. "
+                labels = {"broker": "브로커 보유", "cycle": "사이클 보유", "cycle_before_delete": "삭제 전 사이클 보유"}
+                held_text = ", ".join(
+                    f"{labels.get(name, name)} {'확인 불가' if value is None else str(value) + '주'}"
+                    for name, value in accepted.items())
+                message = (f"사이클 원장 불완전: 원장 합계 {total_qty}주가 {held_text} 어느 쪽과도 달라 재계산을 건너뜁니다. "
                            "기존 사이클 값과 거래 기록을 유지합니다. 사이클 시작 전 보유가 원장에 없을 수 있습니다")
                 # Once per cycle and day: every fill of such a cycle lands here
                 # (an infinite-buy day can bring eight LOC lines).
@@ -1089,8 +1081,7 @@ class Engine:
             status = STATUS_ACTIVE
         elif division_count > 0 and buy_round >= division_count and total_qty > 0:
             status = STATUS_PENDING_EXTENSION
-
-        cycle_db.update({
+        cycle_update = {
             "current_round": buy_round,
             "total_spent": round(total_spent, 2),
             "total_qty": total_qty,
@@ -1099,7 +1090,14 @@ class Engine:
             "total_commission": round(total_commission, 2),
             "status": status,
             "updated": self._now(),
-        }, id=cycle_id)
+        }
+        if keep_status:
+            # Not written at all: the status read at the start can be stale by
+            # now (the sync worker may have closed the cycle meanwhile), and
+            # writing it back would reopen a COMPLETED cycle for LOC buys.
+            status = str(cycle.get("status", STATUS_ACTIVE) or STATUS_ACTIVE)
+            cycle_update.pop("status")
+        cycle_db.update(cycle_update, id=cycle_id)
         return {
             "recalculated": True,
             "cycle_id": cycle_id,
