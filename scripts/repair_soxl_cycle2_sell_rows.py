@@ -1,19 +1,23 @@
-"""LIVE SOXL 사이클 #2 매도 2행 복구 — 기본은 계획만 출력하고 DB에 쓰지 않는다.
+"""LIVE SOXL 사이클 #2 매도 행 복구 — 기본은 계획만 출력하고 DB에 쓰지 않는다.
 
 11-28 LIVE: 사이클 #2(dvijhiqxrdslimffqukbunqzisxccpde)는 11/17 외부 매수로 자동
-생성됐다. 그때 이미 134주를 들고 있었지만 그 매수 기록은 원장에 없다. 11/24와 11/28
-체결 동기화 뒤 `_recalculate_cycle_from_trades`가 원장 15주만으로 다시 계산했고,
+생성됐다. 그때 이미 134주를 들고 있었지만 그 매수 기록은 원장에 없다. 11/24, 11/28,
+12/01 체결 동기화 뒤 `_recalculate_cycle_from_trades`가 원장만으로 다시 계산했고,
 매도 행의 누적 칸을 원장 평단으로 덮어썼다.
 
 - 11/23 SELL 30 @ 43.21: 평단 43.76 / -1.51%로 저장됨.
   체결 기록(IB_PARTIAL_SELL_FILLED)은 실현 -$1,251.43, 잔량 135주.
 - 11/27 SELL 16 @ 36.57: 평단 33.04 / +10.41%로 저장됨.
   체결 기록은 실현 -$623.54(FireGate 평단 75.45), 잔량 149주.
+- 11/30 SELL 14 @ 39.60: 평단 33.04 / +19.56%로 저장됨.
+  체결 기록은 실현 -$503.29(평단 75.45), 잔량 135주.
+- 12/01 SELL 14 @ 45.67은 체결 당시 값이 남아 있어 대상이 아니다(그때는 원장 합계가
+  음수가 되어 기존 과매도 가드가 재계산을 막았다).
 
 이력 화면과 대시보드는 매도 행의 avg_buy_price로 실현손익을 계산한다
-(page.history/api.py, page.dashboard/api.py). 그래서 두 매도가 이익으로 보인다.
+(page.history/api.py, page.dashboard/api.py). 그래서 손실 매도가 이익으로 보인다.
 
-이 스크립트는 두 매도 행의 avg_buy_price, profit_rate, total_qty_after,
+이 스크립트는 대상 매도 행의 avg_buy_price, profit_rate, total_qty_after,
 total_spent_after를 체결 당시 trade_log 기록으로 되돌린다.
 - 매수 행과 사이클 값은 바꾸지 않는다(사이클은 FireGate·브로커 정렬이 맞춘다).
 - 평단 = (체결금액 - 수수료 - 실현손익) / 수량. 실현손익과 잔량은 체결 이벤트에서 읽는다.
@@ -23,7 +27,7 @@ total_spent_after를 체결 당시 trade_log 기록으로 되돌린다.
 - 대상 행이 각각 정확히 하나이고, 이벤트도 각각 정확히 하나다.
 - 사이클이 SOXL이고 진행 중(ACTIVE·HOLDING·PAUSED·PENDING_EXTENSION)이다.
 
-쓰기 전에 두 행을 JSON으로 백업하고, 쓴 뒤 다시 읽어 검증한다. 주문·FireGate·KIS는 부르지 않는다.
+쓰기 전에 대상 행을 JSON으로 백업하고, 쓴 뒤 다시 읽어 검증한다. 주문·FireGate·KIS는 부르지 않는다.
 원장 재계산 가드(fix/ib-ledger-recalc-guard)가 LIVE에 반영된 뒤에 실행해야 다음 체결
 동기화가 다시 덮어쓰지 않는다.
 """
@@ -43,6 +47,7 @@ TARGETS = (
     # broker order no, trade date, qty, price
     ("0030242839", "2026-11-23", 30, 43.21),
     ("0030897681", "2026-11-27", 16, 36.57),
+    ("0030122961", "2026-11-30", 14, 39.60),
 )
 OPEN_STATUSES = ("ACTIVE", "HOLDING", "PAUSED", "PENDING_EXTENSION")
 FIELDS = ("avg_buy_price", "profit_rate", "total_qty_after", "total_spent_after")
@@ -180,7 +185,7 @@ def apply(db_path, plan, confirm_text, out_dir):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--db", default=str(ROOT / "data/live/trading.db"))
-    parser.add_argument("--apply", action="store_true", help="계획대로 두 행을 쓴다")
+    parser.add_argument("--apply", action="store_true", help="계획대로 대상 행을 쓴다")
     parser.add_argument("--confirm", default="", help="계획 출력의 확인 문구를 그대로")
     parser.add_argument("--out-dir", default=str(ROOT / "data/reconciliation-audits"))
     args = parser.parse_args(argv)
