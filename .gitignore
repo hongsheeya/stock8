@@ -7,10 +7,11 @@ node_modules/
 /test/
 package-lock.json
 
-# Runtime/private recovery data. Keep real credentials and database dumps out of
-# the public repository; store them in a private backup channel instead.
-data/*.db
-data/db/*.db
+# Runtime/private recovery data. The repository is public: nothing under data/
+# is committed (DBs, state, runtime logs, repair backups). Order numbers, cash
+# balances, FireGate IDs and e-mail addresses live there. Back it up through the
+# private channel in docs/recovery.md instead.
+/data/
 *.sqlite
 *.sqlite3
 
@@ -121,10 +122,6 @@ celerybeat.pid
 # Environments
 .env
 .venv
-data/paper/
-data/live/
-data/reconciliation-audits/
-data/runtime-logs/
 docs/screenshots/
 env/
 venv/
