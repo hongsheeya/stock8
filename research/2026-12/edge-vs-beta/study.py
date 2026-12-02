@@ -1,4 +1,4 @@
-"""Edge vs beta — research/2026-12/edge-vs-beta (see PREREG.md, commit 94b1859).
+"""Edge vs beta — research/2026-12/edge-vs-beta (see PREREG.md, commit d86fc01; 94b1859 before the 2026-12-03 history rewrite).
 
 Read-only. Standard library only. SQLite databases are opened with a
 `file:...?mode=ro` URI; nothing is written except stdout. No broker, FireGate
@@ -880,7 +880,7 @@ def main(argv=None):
     parser.add_argument("--yahoo-csv", default=str(DEFAULT_YAHOO))
     args = parser.parse_args(argv)
 
-    out = ["# 엣지 vs 베타 — 실행 결과 (study.py, PREREG 94b1859)", ""]
+    out = ["# 엣지 vs 베타 — 실행 결과 (study.py, PREREG d86fc01)", ""]
     yahoo = load_yahoo(args.yahoo_csv)
     archive = load_archive(args.ks_archive)
     prices, subs = merge_ks_prices(archive, yahoo)
