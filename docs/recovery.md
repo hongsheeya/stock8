@@ -89,8 +89,8 @@ cp -a /tmp/stock8-private-recovery-YYYYMMDDTHHMMSSZ/build/dist/build/. build/dis
 The GitHub repository is public, so the following are intentionally not tracked:
 
 - `config/`
-- `data/*.db`
-- `data/db/*.db`
+- everything under `data/` (DBs, `live_state.json`, runtime logs, trade
+  verification ledgers, reconciliation audits, repair backups)
 - environment files such as `.env`
 - broker credentials, FireGate tokens, scheduler tokens, and database passwords
 
@@ -102,9 +102,14 @@ password and must not be published to GitHub.
 The GitHub backup alone can restore the code, but it cannot restore live account
 connectivity without the private files above.
 
-## Runtime Data Included
+## Runtime Data Is Not Committed
 
-The repository may include small JSON snapshots under `data/daytrade/` and repair
-backups under `data/backups/` when they do not contain API credentials or tokens.
-These are useful for diagnostics and state reconstruction, but secrets must stay
-in the private backup channel above.
+Earlier the repository carried JSON snapshots under `data/daytrade/` and repair
+backups under `data/backups/`. They held broker order numbers, cash balances,
+FireGate portfolio and document IDs, and an e-mail address, so they were removed
+from the index (they remain in git history). The app never read those top-level
+copies: runtime state lives under `data/paper/` and `data/live/<scope>/`.
+
+Keep diagnostics and repair backups in the private backup channel above. To share
+a snapshot in a PR or note, copy only the fields needed and mask order numbers,
+account numbers and IDs.
