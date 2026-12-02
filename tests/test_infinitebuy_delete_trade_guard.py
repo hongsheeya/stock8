@@ -102,6 +102,36 @@ class DeleteTradeGuardTests(unittest.TestCase):
         stored = engine._cycle_db().get(id="c1")
         self.assertEqual((stored["status"], stored["total_qty"]), ("PAUSED", 3))
 
+    def test_status_closed_meanwhile_is_not_written_back(self):
+        # Review case: the sync worker closes the cycle while the delete's
+        # rebuild is writing rows; the delete must not write ACTIVE back.
+        rows = [_row("b1", "BUY", 10, 100.0, "2026-11-16", avg=0, qty_after=0),
+                _row("dup", "BUY", 10, 100.0, "2026-11-16", avg=0, qty_after=0)]
+        engine, _logs = _ledger(rows, {**SOXL_LOCAL, "total_qty": 10, "total_spent": 1000.0})
+        trade_db = engine._trade_db()
+        original_update = trade_db.update
+
+        def update_and_close(data, id=None, **where):
+            engine._cycle_db().update({"status": "COMPLETED"}, id="c1")
+            return original_update(data, id=id, **where)
+
+        trade_db.update = update_and_close
+        result = engine.delete_trade("dup")
+        self.assertTrue(result["recalculated"])
+        self.assertEqual(engine._cycle_db().get(id="c1")["status"], "COMPLETED")
+
+    def test_rebuild_error_still_reports_the_deleted_row(self):
+        engine, _logs = _ledger(CYCLE2_ROWS, CYCLE2)
+
+        def broken(*_a, **_k):
+            raise RuntimeError("boom")
+
+        engine._recalculate_cycle_from_trades = broken
+        result = engine.delete_trade("s2")
+        self.assertEqual((result["deleted"], result["recalculated"], result["reason"]),
+                         (True, False, "recalculation_error"))
+        self.assertIsNone(engine._trade_db().get(id="s2"))
+
     def test_trade_without_a_cycle_is_just_deleted(self):
         engine, _logs = _ledger([dict(_row("x", "BUY", 1, 1.0, "2026-11-16", avg=0, qty_after=0), cycle_id="")],
                                 CYCLE2)
