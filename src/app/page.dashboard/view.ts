@@ -2054,7 +2054,7 @@ export class Component implements OnInit {
         }
         const confirmed = await this.service.modal.show({
             title: '거래 삭제',
-            message: `Round ${trade.round || '?'} ${trade.action} — 이 거래를 삭제하시겠습니까? 사이클 통계가 재계산됩니다.`,
+            message: `Round ${trade.round || '?'} ${trade.action} — 이 거래를 삭제하시겠습니까? 남은 거래 기록이 사이클 보유와 맞을 때만 사이클 통계를 다시 계산합니다.`,
             action: '삭제',
             cancel: '취소',
         });
@@ -2062,7 +2062,12 @@ export class Component implements OnInit {
 
         const { code, data } = await wiz.call("delete_trade", { trade_id: trade.id });
         if (code === 200) {
-            this.addToast('success', '삭제 완료', '거래가 삭제되었습니다.');
+            if (data?.recalculated === false && data?.message) {
+                // 12-03: the row is gone but the cycle was kept (ledger short of the holding).
+                this.addToast('warning', '삭제 완료 · 통계 유지', data.message);
+            } else {
+                this.addToast('success', '삭제 완료', data?.message || '거래가 삭제되었습니다.');
+            }
             // 상세 데이터 새로고침
             if (this.detailCycle?.id) {
                 await this.openCycleDetail(this.detailCycle);
