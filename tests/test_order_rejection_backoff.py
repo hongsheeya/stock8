@@ -17,6 +17,8 @@ from test_daytrade_partial_fill_logging import _engine
 ACCOUNT_ERROR = "국내주식 SELL 주문 실패 [114800]: 모의투자 주문이 불가한 계좌입니다. (qty=1317, price=0)"
 SYMBOL_ERROR = "국내주식 BUY 주문 실패 [252670]: 모의투자 주문처리가 안되었습니다(매매불가 종목) (qty=15200)"
 RATE_ERROR = "국내주식 SELL 주문 실패 [114800]: 초당 거래건수를 초과하였습니다. (qty=1317)"
+NO_HOLDING_ERROR = ("국내주식 SELL 주문 실패 [114800]: 모의투자 잔고내역이 없습니다. "
+                    "(qty=1329, price=0, order_type=MARKET, ord_dvsn=01)")
 
 
 class _Clock:
@@ -75,7 +77,8 @@ class RejectionKindTests(unittest.TestCase):
         # Digits alone never classify: overseas errors carry CANO, qty and price.
         self.assertEqual(kind("매도 주문 실패 [AVEX]: 주문 오류 (rt_cd=1, CANO=40910000, qty=40070000)"), "other")
         self.assertEqual(kind(RATE_ERROR), "rate")
-        self.assertEqual(kind("잔고내역이 없습니다"), "other")
+        self.assertEqual(kind("잔고내역이 없습니다"), "no_holding")
+        self.assertEqual(kind(NO_HOLDING_ERROR), "no_holding")
         self.assertEqual(kind(""), "other")
 
 
@@ -175,6 +178,33 @@ class AccountHaltTests(unittest.TestCase):
             engine, _stored, _log = _engine()
             _run(engine, _state(), "SELL_FULL", 1317, error=error, clock=self.clock)
             self.assertIsNone(engine._account_halt_status("KS"))
+
+
+class NoHoldingRejectionTests(unittest.TestCase):
+    """12-02 PAPER 114800: the stale balance read stayed in the 120 s cache, so
+    every following exit-watch tick re-sold the same 1329 shares."""
+
+    def setUp(self):
+        sys._trading_daytrade_account_halt = {}
+
+    def test_no_holding_sell_rejection_drops_the_balance_cache_only(self):
+        engine, _stored, _log = _engine()
+        engine._invalidate_kis_cache = Mock()
+        state = _state(qty=1329)
+        _result, broker = _run(engine, state, "SELL_FULL", 1329, error=NO_HOLDING_ERROR, precomputed=True)
+        self.assertEqual(broker.sell_domestic_order.call_count, 1)
+        engine._invalidate_kis_cache.assert_called_once_with()
+        # A rejection is no balance read: the quantity waits for the next sync.
+        self.assertEqual(state["position_qty"], 1329)
+        self.assertEqual(state["last_order_failure_action"], "SELL_FULL")
+        self.assertIsNone(engine._account_halt_status("KS"))
+
+    def test_other_rejections_keep_the_cache(self):
+        for error in (RATE_ERROR, "국내주식 SELL 주문 실패 [114800]: 주문 오류 (rt_cd=1)"):
+            engine, _stored, _log = _engine()
+            engine._invalidate_kis_cache = Mock()
+            _run(engine, _state(), "SELL_FULL", 1317, error=error, precomputed=True)
+            engine._invalidate_kis_cache.assert_not_called()
 
 
 class SymbolBlockTests(unittest.TestCase):
