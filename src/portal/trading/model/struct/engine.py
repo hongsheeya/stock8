@@ -788,20 +788,27 @@ class Engine:
         accepted = {"cycle_before_delete": before_qty}
         if str(cycle.get("status", "") or "").upper() != STATUS_COMPLETED and before_qty is not None:
             accepted["cycle"] = before_qty - self._ledger_signed_qty(trade)
-        recalc = self._recalculate_cycle_from_trades(cycle_id, accepted_qtys=accepted, keep_status=True)
+        try:
+            recalc = self._recalculate_cycle_from_trades(cycle_id, accepted_qtys=accepted, keep_status=True)
+        except Exception as exc:
+            # The row is already gone; say so instead of answering 400.
+            recalc = {"recalculated": False, "reason": "recalculation_error", "error": str(exc)[:200]}
 
         symbol = cycle.get("symbol", "")
+        held_text = f"{before_qty}주" if before_qty is not None else "확인 불가"
+        reason = recalc.get("reason", "")
         if recalc.get("recalculated"):
             message = "거래를 삭제하고 사이클 통계를 다시 계산했습니다."
+        elif reason == "ledger_qty_mismatch":
+            message = (f"거래는 삭제했지만, 남은 거래 기록의 합계({recalc.get('ledger_qty')}주)가 사이클 보유"
+                       f"({held_text})를 설명하지 못해 사이클 통계와 다른 거래의 누적 값은 그대로 두었습니다.")
+        elif reason == "ledger_incomplete":
+            message = ("거래는 삭제했지만, 남은 거래 기록에 그 시점 보유보다 많이 판 매도가 있어(과거 매수 기록 누락) "
+                       f"사이클 보유({held_text})를 설명하지 못합니다. 사이클 통계와 다른 거래의 누적 값은 그대로 두었습니다.")
+        elif reason == "recalculation_error":
+            message = f"거래는 삭제했지만 사이클 통계를 다시 계산하지 못했습니다: {recalc.get('error', '')}"
         else:
-            reason = recalc.get("reason", "")
-            ledger_qty = recalc.get("ledger_qty")
-            if reason in ("ledger_qty_mismatch", "ledger_incomplete") and ledger_qty is not None:
-                message = (f"거래는 삭제했지만, 남은 거래 기록의 합계({ledger_qty}주)가 사이클 보유"
-                           f"({before_qty if before_qty is not None else '확인 불가'}주)를 설명하지 못해 "
-                           "사이클 통계와 다른 거래의 누적 값은 그대로 두었습니다.")
-            else:
-                message = "거래는 삭제했지만 사이클 통계는 다시 계산하지 않았습니다."
+            message = "거래는 삭제했지만 사이클 통계는 다시 계산하지 않았습니다."
         self._log_event(symbol, cycle_id, "TRADE_DELETE",
                         message=f"거래 삭제됨 (ID: {str(trade_id)[:8]}...): {message}")
         return {
@@ -1074,10 +1081,7 @@ class Engine:
             status = STATUS_ACTIVE
         elif division_count > 0 and buy_round >= division_count and total_qty > 0:
             status = STATUS_PENDING_EXTENSION
-        if keep_status:
-            status = str(cycle.get("status", STATUS_ACTIVE) or STATUS_ACTIVE)
-
-        cycle_db.update({
+        cycle_update = {
             "current_round": buy_round,
             "total_spent": round(total_spent, 2),
             "total_qty": total_qty,
@@ -1086,7 +1090,14 @@ class Engine:
             "total_commission": round(total_commission, 2),
             "status": status,
             "updated": self._now(),
-        }, id=cycle_id)
+        }
+        if keep_status:
+            # Not written at all: the status read at the start can be stale by
+            # now (the sync worker may have closed the cycle meanwhile), and
+            # writing it back would reopen a COMPLETED cycle for LOC buys.
+            status = str(cycle.get("status", STATUS_ACTIVE) or STATUS_ACTIVE)
+            cycle_update.pop("status")
+        cycle_db.update(cycle_update, id=cycle_id)
         return {
             "recalculated": True,
             "cycle_id": cycle_id,
