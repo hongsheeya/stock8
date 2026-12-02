@@ -20,6 +20,9 @@ _DATA_ROOT = "data/paper/daytrade" if _TRADING_MODE == "PAPER" else "data/live/d
 _PAPER_MODE = _TRADING_MODE == "PAPER"
 # Longer than the 120 s balance cache plus the broker's holding-update lag.
 _READOPT_GRACE_SEC = 180.0
+# Successful balance reads must leave a symbol out this long in a row before
+# its order history is closed; one read that misses a holding closes nothing.
+_FLAT_HISTORY_LAG_SEC = 1800.0
 # Process-wide USD/KRW so the yfinance fallback is not hit on every signal tick.
 _USD_KRW_CACHE = sys.__dict__.setdefault("_stock8_daytrade_usd_krw", {})
 _PAPER_CONTINUOUS = _PAPER_MODE and str(os.environ.get("STOCK8_PAPER_CONTINUOUS", "true") or "true").lower() in ("1", "true", "yes", "on")
@@ -2223,13 +2226,20 @@ class DomesticDaytradeEngine:
     _REGIME_OPEN_REASON = "지수 시가 복귀"
     _REGIME_TREND_END_REASONS = (_REGIME_REVERSAL_REASON, _REGIME_OPEN_REASON)
 
-    def _mark_exit_watch(self, state, reason="", action="", order_no=""):
+    def _mark_exit_watch(self, state, reason="", action="", order_no="", closed=None):
+        """closed: whether this fill itself sold the whole position (None:
+        position_qty decides). A quantity the balance zeroed meanwhile, or a
+        sell nobody confirmed, must not close the order history."""
         state["last_exit_watch_at"] = self._timestamp()
         if str(reason or "").startswith(self._REGIME_TREND_END_REASONS):
             # Kept apart from last_exit_reason, which later fill syncs overwrite.
             state["regime_reversal_exit_at"] = state["last_exit_watch_at"]
         if str(action or "").startswith("SELL") and self._safe_int(state.get("position_qty", 0), 0) <= 0:
             state["flat_after_exit_at"] = _clock.time()
+            if closed is None or closed:
+                # Unlike the grace above, a new entry never clears this:
+                # orders before it belong to a closed position.
+                state["position_flat_at"] = state["last_exit_watch_at"]
         if reason != "":
             state["last_exit_reason"] = reason
         if action != "":
@@ -2668,7 +2678,8 @@ class DomesticDaytradeEngine:
         exit_action = self._pending_sell_exit_action(state)
         state["last_exit_price"] = round(filled_price, 4)
         reason = f"미장 매도 체결 확인 ${filled_price:,.2f}"
-        self._mark_exit_watch(state, reason=reason, action=exit_action, order_no=order_no)
+        self._mark_exit_watch(state, reason=reason, action=exit_action, order_no=order_no,
+                              closed=before is not None and self._safe_int(before, 0) - filled_qty <= 0)
         gross = round(realized, 4)
         fees = self._us_fees(entry_avg, filled_price, filled_qty) if entry_avg > 0 else 0.0
         message = (f"{symbol} {exit_action} 실행 | {filled_qty}주 · ${filled_price:.2f} | 손익 ${gross:+.2f} | "
@@ -2889,7 +2900,8 @@ class DomesticDaytradeEngine:
             else f"{exit_action} 시장가 매도 체결 확인 ₩{round(filled_price):,}"
         )
         state["last_exit_price"] = round(filled_price, 4)
-        self._mark_exit_watch(state, reason=exit_reason, action=exit_action, order_no=str(order_no))
+        self._mark_exit_watch(state, reason=exit_reason, action=exit_action, order_no=str(order_no),
+                              closed=before is not None and self._safe_int(before, 0) - filled_qty <= 0)
         with self._global_lock("trade_log_fill"):
             if not self._trade_log_has_fill(order_no, symbol, "SELL", state.get("pending_sell_placed_at", "")):
                 name = state.get("name", "")
@@ -3021,7 +3033,7 @@ class DomesticDaytradeEngine:
 
     _MOC_SYNC_KEYS = ("position_qty", "avg_price", "orders", "last_exit_price", "last_exit_watch_at",
                       "last_exit_reason", "last_exit_action", "last_exit_order_no", "flat_after_exit_at",
-                      "regime_reversal_exit_at", "realized_profit", "daily_realized_profit", "daily_realized_date",
+                      "position_flat_at", "regime_reversal_exit_at", "realized_profit", "daily_realized_profit", "daily_realized_date",
                       "buy1_used", "buy2_used", "first_buy_date", "carried_overnight")
 
     def _us_moc_reconcile(self, state, symbol):
@@ -3262,6 +3274,7 @@ class DomesticDaytradeEngine:
 
             state["symbol"] = symbol
             state["market"] = market
+            state.pop("broker_absent_since", None)
             state["name"] = item.get("name", state.get("name", "") or self.strategy.symbol_name(symbol))
             broker_last_price = self._safe_float(item.get("current_price", 0), 0)
             eval_amount = self._safe_float(item.get("eval_amount", 0), 0)
@@ -3315,10 +3328,14 @@ class DomesticDaytradeEngine:
             changed = True
 
         # 로컬 state에 보유중으로 표시돼있지만 브로커에 없는 종목 → 수량 0으로 정리
+        now_at = self._timestamp()
+        absent_long_before = (self._now() - datetime.timedelta(seconds=_FLAT_HISTORY_LAG_SEC)).strftime("%Y-%m-%d %H:%M:%S")
         for key, state in state_map.items():
             local_qty = self._safe_int(state.get("position_qty", 0), 0)
             local_market = str(state.get("market", "KS") or "KS").upper()
-            if local_qty > 0 and local_market in fetched_markets and key not in broker_keys:
+            if local_market not in fetched_markets or key in broker_keys:
+                continue
+            if local_qty > 0:
                 state["position_qty"] = 0
                 state["avg_price"] = 0.0
                 state["buy1_used"] = False
@@ -3327,6 +3344,28 @@ class DomesticDaytradeEngine:
                 state["broker_unmanaged_qty"] = 0
                 state["updated_at"] = self._timestamp()
                 state_map[key] = state
+                changed = True
+            # Without a sell row the zeroed lot stayed open in the order
+            # history (PAPER 114800, EMBJ, QNT, AMD, BW, ASPN). It is closed
+            # once successful reads have left the symbol out for
+            # _FLAT_HISTORY_LAG_SEC in a row: one read can miss a holding (no
+            # continuation query, a fill not shown yet), and a closed history
+            # would leave that holding unmanaged with adoption off. A buy
+            # still waiting for its fill is left to its own confirmation.
+            open_lot = not state.get("pending_buy_order_no") and \
+                self._safe_int(self._state_order_open_position(state).get("qty", 0), 0) > 0
+            absent_since = str(state.get("broker_absent_since", "") or "")
+            if not open_lot:
+                if "broker_absent_since" in state:
+                    state.pop("broker_absent_since", None)
+                    changed = True
+            elif not absent_since:
+                state["broker_absent_since"] = now_at
+                changed = True
+            elif absent_since <= absent_long_before:
+                if absent_since > str(state.get("position_flat_at", "") or ""):
+                    state["position_flat_at"] = absent_since
+                state.pop("broker_absent_since", None)
                 changed = True
 
         if changed:
@@ -3628,14 +3667,55 @@ class DomesticDaytradeEngine:
             required = (base_price + max(1.0, base_price * 0.001)) / ratio
         return float(required)
 
+    _FINAL_ORDER_STATUSES = ("FILLED", "CANCELLED")
+
+    def _order_row_filled_qty(self, order):
+        """Shares an order row moved, leaning towards holding less.
+
+        An unconfirmed row never adds holdings: an unconfirmed buy counts
+        nothing (AVEX/HUBS expired unfilled), an unconfirmed sell its whole
+        quantity as before (ASPN's expired SELL_FULL)."""
+        status = str(order.get("status", "") or "").upper()
+        requested = self._safe_int(order.get("qty", 0), 0)
+        filled = self._safe_int(order.get("filled_qty", 0), 0)
+        if status == "":
+            return requested  # rows from before order status was recorded
+        if str(order.get("action", "") or "").upper().startswith("SELL") and status not in self._FINAL_ORDER_STATUSES:
+            return requested
+        if filled > 0:
+            return filled
+        return requested if status == "FILLED" else 0
+
     def _state_order_open_position(self, state):
-        orders = list((state or {}).get("orders", []) or [])
+        """Shares the order history still holds open, and their average price.
+
+        Only filled quantities count, and nothing before position_flat_at
+        (a fill of ours that sold everything, or balances that left the
+        symbol out for _FLAT_HISTORY_LAG_SEC in a row).
+        12-02 PAPER 114800: an 11-13 BUY1 of 1317 shares left the account
+        without a sell row, so every rebuild still held 1317 shares; that
+        switched off the re-adoption grace, and it adopts any balance as a
+        managed position even with daytrade_adopt_broker_positions=false.
+        AVEX/HUBS expired unfilled and still counted 44 and 2 shares.
+        The buy still waiting for its fill counts in full, as before."""
+        state = state or {}
+        orders = list(state.get("orders", []) or [])
+        flat_at = str(state.get("position_flat_at", "") or "")
+        pending_buy = str(state.get("pending_buy_order_no", "") or "")
+        # KIS numbers orders per day; an older row may carry the same number.
+        pending_placed_at = str(state.get("pending_buy_placed_at", "") or "")
         open_qty = 0
         open_cost = 0.0
         for order in orders:
             action = str(order.get("action", "") or "").upper()
-            qty = self._safe_int(order.get("qty", 0), 0)
             price = self._safe_float(order.get("price", 0), 0)
+            if pending_buy and action.startswith("BUY") and self._same_order_no(order.get("order_no", ""), pending_buy) \
+                    and str(order.get("timestamp", "") or "") >= pending_placed_at:
+                qty = self._safe_int(order.get("qty", 0), 0)
+            elif flat_at and str(order.get("timestamp", "") or "") < flat_at:
+                continue
+            else:
+                qty = self._order_row_filled_qty(order)
             if qty <= 0 or price <= 0:
                 continue
             if action.startswith("BUY"):
@@ -6240,7 +6320,10 @@ class DomesticDaytradeEngine:
         state["last_signal"] = "SELL_MANUAL_NOW"
         state["last_manual_exit_at"] = self._timestamp()
         state["last_exit_price"] = round(exec_price, 4) if exec_price > 0 else 0.0
-        self._mark_exit_watch(state, reason="사용자 즉시 매도를 실행했습니다.", action="SELL_MANUAL_NOW", order_no=order.get("order_no", ""))
+        # No fill check here (the US branch assumes one): the order history
+        # stays open until the balance stops listing the shares.
+        self._mark_exit_watch(state, reason="사용자 즉시 매도를 실행했습니다.", action="SELL_MANUAL_NOW",
+                              order_no=order.get("order_no", ""), closed=False)
         state["updated_at"] = self._timestamp()
         self._append_order(state, "SELL_MANUAL_NOW", sell_qty, exec_price, order, strategy_id=strategy_id, reason="사용자 즉시 매도")
         self._store_state(state)
