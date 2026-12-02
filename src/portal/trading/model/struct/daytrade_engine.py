@@ -3278,7 +3278,11 @@ class DomesticDaytradeEngine:
             # shares (holding-update lag, then a 120 s cache). Re-adopting them
             # made the exit watch re-send sells for shares that no longer
             # existed ("잔고내역이 없습니다") on every tick until the cache expired.
-            recently_flat = managed_qty <= 0 and (
+            # The grace keys on our own position, not on the order history:
+            # 12-02 PAPER 114800 kept an unsold 11-13 BUY (the account was
+            # rejected 11-16), so the rebuilt quantity stayed 1317, the grace
+            # never applied and the flat-close sell went out three more times.
+            recently_flat = prev_qty <= 0 and (
                 _clock.time() - self._safe_float(state.get("flat_after_exit_at", 0), 0) < _READOPT_GRACE_SEC)
             if recently_flat:
                 pass
@@ -4982,13 +4986,16 @@ class DomesticDaytradeEngine:
     _SYMBOL_REJECT_MARKERS = ("매매불가 종목",)
     # Classified for logs/tests only; the regular failure cooldown handles it.
     _RATE_LIMIT_MARKERS = ("EGW00201", "초당 거래건수")
+    # The broker holds none of the shares we tried to sell. Only the balance
+    # cache is dropped: the answer is no balance read, so position_qty stays.
+    _NO_HOLDING_MARKERS = ("잔고내역이 없습니다",)
 
     class OrderBackoff(Exception):
         """Raised by _submit_order instead of sending; nothing reached the broker."""
 
     @classmethod
     def _order_rejection_kind(cls, message):
-        """'account' | 'symbol' | 'rate' | 'other' for a broker order error."""
+        """'account' | 'symbol' | 'rate' | 'no_holding' | 'other' for a broker order error."""
         text = str(message or "")
         if any(marker in text for marker in cls._ACCOUNT_REJECT_MARKERS):
             return "account"
@@ -4996,6 +5003,8 @@ class DomesticDaytradeEngine:
             return "symbol"
         if any(marker in text for marker in cls._RATE_LIMIT_MARKERS):
             return "rate"
+        if any(marker in text for marker in cls._NO_HOLDING_MARKERS):
+            return "no_holding"
         return "other"
 
     def _account_halt_key(self, market="KS"):
@@ -5674,6 +5683,11 @@ class DomesticDaytradeEngine:
                 state["buy_blocked_reason"] = error_message[:200]
             state["updated_at"] = self._timestamp()
             self._store_state(state)
+            if rejection == "no_holding" and str(action).startswith("SELL"):
+                # 12-02 PAPER 114800: a balance read taken just after our fill
+                # still listed the sold shares and was then served from the
+                # 120 s cache to every following sell. The next sync reads anew.
+                self._invalidate_kis_cache()
             if rejection == "account":
                 self._record_account_halt(error_message, market)
                 self._append_runtime_log("error", self._account_halt_issue(action, market) or f"계좌 주문 거부: {error_message}",
@@ -9943,6 +9957,11 @@ class DomesticDaytradeEngine:
             "filled_price": round(max(0.0, self._safe_float(filled_price, 0)), 4),
         })
         state["orders"] = orders
+        if str(action or "").upper().startswith("BUY") and state.get("flat_after_exit_at"):
+            # A new entry ends the previous flat exit's re-adoption grace: the
+            # balance may now list shares we really hold, and the grace keys
+            # on position_qty, which a lagging balance can zero meanwhile.
+            state["flat_after_exit_at"] = 0
 
     def _safe_json_dumps(self, payload):
         try:
