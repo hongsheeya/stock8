@@ -19,6 +19,7 @@ import glob
 import io
 import json
 import math
+import os
 import re
 import sqlite3
 import sys
@@ -26,7 +27,23 @@ import urllib.parse
 from collections import defaultdict
 from pathlib import Path
 
-DATA = Path(r"C:\Users\giguk\stock8\data")
+def _default_data_dir():
+    """Runtime data folder: $STOCK8_DATA, else the nearest checkout that has data/live/trading.db.
+
+    A git worktree (.claude/worktrees/<name>) has no runtime data, so walk up to the
+    main checkout instead of hard-coding a machine-specific path.
+    """
+    env = os.environ.get("STOCK8_DATA")
+    if env:
+        return Path(env)
+    root = Path(__file__).resolve().parents[3]
+    for candidate in (root, *root.parents):
+        if (candidate / "data" / "live" / "trading.db").is_file():
+            return candidate / "data"
+    return root / "data"
+
+
+DATA = _default_data_dir()
 DEFAULT_YAHOO = Path(__file__).resolve().parents[3] / "data" / "research-20261202-edge-vs-beta" / "yahoo_daily.csv"
 
 KS_FEE = 0.00015            # _KR_FEE_RATE (daytrade_engine.py), commission_bps 1.5

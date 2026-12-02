@@ -110,7 +110,7 @@
 
 ## 데이터와 출처
 - **DB** (읽기 전용 `file:...?mode=ro`):
-  - `C:\Users\giguk\stock8\data\live\trading.db`, `C:\Users\giguk\stock8\data\paper\trading.db`
+  - `<메인 체크아웃>\data\live\trading.db`, `<메인 체크아웃>\data\paper\trading.db`
   - 국내: `trade_log` 중 `strategy_id = paper_regime_trend`
   - SOXL: `cycle_trade`(11-25 이후 체결), `IB_BROKER_HOLDING_SNAPSHOT_ALIGNED`, `IB_PARTIAL_SELL_FILLED` 메시지
 - **거래 검증 장부:** `data/{live,paper}/trade_verification/*.json`
@@ -181,5 +181,5 @@
 python -X utf8 -I research\2026-12\edge-vs-beta\study.py --yahoo-csv <저장소 밖 경로>\yahoo_daily.csv > research\2026-12\edge-vs-beta\results.txt
 .venv\Scripts\python.exe -X utf8 -m unittest discover -s tests -q
 ```
-- DB·보관본·백업 경로는 `--live-db`, `--paper-db`, `--ks-archive`, `--relink-backup` 등으로 바꿀 수 있다. 기본값은 `C:\Users\giguk\stock8\data\...`다.
+- DB·보관본·백업 경로는 `--live-db`, `--paper-db`, `--ks-archive`, `--relink-backup` 등으로 바꿀 수 있다. 기본 데이터 폴더는 환경 변수 `STOCK8_DATA`, 없으면 `data\live\trading.db`가 있는 가장 가까운 상위 체크아웃의 `data\`다(worktree에서 돌려도 메인 체크아웃 데이터를 찾는다).
 - 기간 상수(`ENABLED`, `SOXL_END`)를 늘려 다시 돌리면 그것은 새 분석이다. 늘린 기간과 판정 규칙을 먼저 사전 등록한다.
