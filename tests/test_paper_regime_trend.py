@@ -65,7 +65,12 @@ class RegimeTrendTests(unittest.TestCase):
         bars = [{"time": "09:33", "close": 1}, {"time": "09:34", "close": 2}, {"time": "09:35", "close": 3}]
         self.assertEqual(engine._regime_closed_bar(bars, "KS", 5)["close"], 2)
         self.assertIsNone(engine._regime_closed_bar([{"close": 1}], "KS", 5))
-        self.assertEqual(engine._regime_closed_bar([{"timestamp": "2026-05-26 09:29:00", "close": 7}], "KS", 5)["close"], 7)
+        lone = [{"timestamp": "2026-05-26 09:29:00", "close": 7}]
+        self.assertEqual(engine._regime_closed_bar(lone, "KS", 5, fetched_at="2026-05-26 09:30:05")["close"], 7)
+        # 12-02: the last minute alone no longer closes a bucket; the fetch
+        # time (or a later bar) has to show the minute is over.
+        self.assertIsNone(engine._regime_closed_bar(lone, "KS", 5))
+        self.assertIsNone(engine._regime_closed_bar(lone, "KS", 5, fetched_at="2026-05-26 09:29:40"))
         self.assertEqual(engine._regime_signal_bar_minutes("US"), 0)
 
     def test_a_half_built_bucket_from_a_stale_session_is_not_closed(self):
@@ -75,7 +80,7 @@ class RegimeTrendTests(unittest.TestCase):
                  {"time": "11:36", "close": 3}, {"time": "11:37", "close": 4}]
         self.assertEqual(engine._regime_closed_bar(stale, "KS", 5)["close"], 2)
         fresh = stale + [{"time": "11:39", "close": 5}]
-        self.assertEqual(engine._regime_closed_bar(fresh, "KS", 5)["close"], 5)
+        self.assertEqual(engine._regime_closed_bar(fresh, "KS", 5, fetched_at="2026-05-26 11:40:05")["close"], 5)
         gap = [{"time": "11:33", "close": 1}, {"time": "11:38", "close": 6}, {"time": "11:41", "close": 7}]
         engine = self._engine({}, now=(11, 42))
         self.assertEqual(engine._regime_closed_bar(gap, "KS", 5)["close"], 6)  # a later bar closes it

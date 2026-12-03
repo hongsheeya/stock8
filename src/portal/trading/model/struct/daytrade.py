@@ -1059,6 +1059,23 @@ class Daytrade:
         except Exception:
             return default
 
+    def _profit_factor_issue(self, summary, label="손익비", no_trade="거래 없음"):
+        """Quality-issue text for a profit factor under its floor (display only).
+
+        _summarize_backtest stores an undefined profit factor (no losing sell)
+        as 0 with profit_factor_defined=False, and the gate still fails it.
+        12-02: "검증 손익비 0.00" read as a loss-only record when the
+        validation sells simply had no loss. Summaries without the flag (older
+        books) keep the number."""
+        summary = summary or {}
+        value = self._safe_float(summary.get("profit_factor", 0), 0)
+        if summary.get("profit_factor_defined", True) is not False:
+            return f"{label} {value:.2f}"
+        sells = self._safe_int(summary.get("sell_event_count", 0), 0)
+        if sells <= 0:
+            return no_trade
+        return f"{label} 산출 불가(무손실 {sells}건)"
+
     def _normalize_symbol(self, symbol, market="KS"):
         symbol = str(symbol or "").strip().upper()
         market = str(market or "KS").strip().upper()
@@ -3373,9 +3390,9 @@ print(json.dumps({"ok": True, "rows": rows}, ensure_ascii=False))
                         if abs(max_drawdown) > us_max_drawdown:
                             quality_issues.append(f"MDD {max_drawdown:.2f}%")
                         if profit_factor < us_min_profit_factor:
-                            quality_issues.append(f"손익비 {profit_factor:.2f}")
+                            quality_issues.append(self._profit_factor_issue(summary, "손익비", "학습 거래 없음"))
                         if validation_profit_factor < us_min_validation_profit_factor:
-                            quality_issues.append(f"검증 손익비 {validation_profit_factor:.2f}")
+                            quality_issues.append(self._profit_factor_issue(validation_summary, "검증 손익비", "검증 거래 없음"))
                         if win_rate < us_min_live_win_rate:
                             quality_issues.append(f"승률 {win_rate:.2f}%")
                         if validation_win_rate < us_min_validation_win_rate:
@@ -3406,9 +3423,9 @@ print(json.dumps({"ok": True, "rows": rows}, ensure_ascii=False))
                         if abs(max_drawdown) > ks_max_drawdown:
                             quality_issues.append(f"MDD {max_drawdown:.2f}%")
                         if profit_factor < ks_min_profit_factor:
-                            quality_issues.append(f"손익비 {profit_factor:.2f}")
+                            quality_issues.append(self._profit_factor_issue(summary, "손익비", "학습 거래 없음"))
                         if validation_profit_factor < ks_min_validation_profit_factor:
-                            quality_issues.append(f"검증 손익비 {validation_profit_factor:.2f}")
+                            quality_issues.append(self._profit_factor_issue(validation_summary, "검증 손익비", "검증 거래 없음"))
                         if win_rate < ks_min_live_win_rate:
                             quality_issues.append(f"승률 {win_rate:.2f}%")
                         if validation_win_rate < ks_min_validation_win_rate:

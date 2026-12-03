@@ -14,21 +14,25 @@ Read-only by construction:
 - Runtime JSON files are read in one call and closed before parsing
   (read_json_file). On Windows any open handle, even one shared for
   delete, makes an engine's atomic save (os.replace) fail with WinError 5,
-  so the handle is held only for the read itself.
+  so the handle is held only for the read itself. The day files of
+  runtime_log_history/ (append-only) are read the same way.
 - No KIS, Upbit or FireGate call, no config write, no order path.
 
 A read failure or a missing file is reported as "확인 불가", never as zero
 or as normal. Pure Python (no wiz) so it is unit-tested with temp files.
 """
 import contextlib
+import copy
 import datetime
 import errno
 import hashlib
+import io
 import json
 import os
 import pathlib
 import re
 import sqlite3
+import stat
 import sys
 import threading
 
@@ -56,6 +60,12 @@ ENTRY_BLOCK_MIN = 3
 ENTRY_BLOCK_PREFIX = "단타 신규 진입 차단"
 ACCOUNT_HALT_MARKER = "계좌 주문을 거부"
 RUNTIME_LOG_FILES = {"daytrade_ks": "runtime_logs_ks.json", "daytrade_us": "runtime_logs_us.json"}
+# Since 12-01 the engine also appends every runtime entry (after the same
+# 300 s duplicate filter) to <dt_root>/runtime_log_history/<ks|us>-<date>.jsonl,
+# one JSON object per line. That day file is the whole day's log; the
+# runtime_logs_*.json above keep only the last 300 entries.
+RUNTIME_LOG_HISTORY_DIR = "runtime_log_history"
+RUNTIME_LOG_HISTORY_PREFIX = {"daytrade_ks": "ks", "daytrade_us": "us"}
 # A worker or runtime log silent this long inside its active window is
 # reported as 확인 불가 (the PAPER loop ticks every ~15 s, LIVE jobs every
 # 15-30 s, the engines log a cycle about every 5 min).
@@ -374,6 +384,127 @@ def read_json_file(path, lock=None):
         return _decode_json(raw), "ok"
     except ValueError:
         return None, "error"
+
+
+# A finished day's file never changes and today's only grows, so one summary
+# per file is kept while its size, mtime and file id stay the same: the
+# day's warning/error groups and the first/last time, not the entries.
+_HISTORY_CACHE = sys.__dict__.setdefault("_stock8_daily_report_runtime_history_v1",
+                                         {"lock": threading.Lock(), "files": {}})
+_HISTORY_CACHE_MAX = 32
+# The engine writes json.dumps(entry) with timestamp and level first, so an
+# info line is told apart without parsing it (about 99% of a day file).
+_RT_LINE_HEAD = re.compile(rb'\{"timestamp": "(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)", "level": "([a-z]+)", ')
+_RT_PROBLEM_LEVELS = ("warning", "error")
+
+
+def runtime_history_path(dt_root, lane_name, day):
+    return os.path.join(dt_root, RUNTIME_LOG_HISTORY_DIR,
+                        f"{RUNTIME_LOG_HISTORY_PREFIX[lane_name]}-{day.isoformat()}.jsonl")
+
+
+def _scan_history(raw, day):
+    """Summary of one day file: readable lines, broken lines, first/last
+    time and the day's warning/error groups (not yet finished). A last line
+    without its newline is still being written: left out, not broken."""
+    summary = {"lines": 0, "bad": 0, "first": "", "last": "", "groups": {}}
+    prefix = day.isoformat()
+    for line in io.BytesIO(raw):
+        if not line.endswith(b"\n"):
+            break
+        if not line.strip():
+            continue
+        head = _RT_LINE_HEAD.match(line)
+        if head and head.group(2).decode() not in _RT_PROBLEM_LEVELS:
+            stamp = head.group(1).decode()
+        else:
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                entry = None
+            ts = _parse_ts(entry.get("timestamp")) if isinstance(entry, dict) else None
+            if ts is None:
+                summary["bad"] += 1
+                continue
+            stamp = ts.strftime("%Y-%m-%d %H:%M:%S")
+            _add_problem(summary["groups"], entry, prefix)
+        summary["lines"] += 1
+        summary["first"] = min(summary["first"] or stamp, stamp)
+        summary["last"] = max(summary["last"], stamp)
+    return summary
+
+
+def read_runtime_history(path, day):
+    """(summary, state) of a runtime_log_history day file: ok | missing |
+    error. Broken lines are skipped and counted; a file with lines of which
+    none is readable is an error, never an empty log."""
+    try:
+        info = os.stat(path)
+    except FileNotFoundError:
+        return None, "missing"
+    except OSError:
+        return None, "error"
+    if not stat.S_ISREG(info.st_mode):
+        return None, "error"
+    key = os.path.normcase(os.path.abspath(path))
+    sig = (info.st_size, info.st_mtime_ns, info.st_ino, day.isoformat())
+    lock, files = _HISTORY_CACHE["lock"], _HISTORY_CACHE["files"]
+    with lock:
+        cached = files.pop(key, None)
+        if cached is not None:
+            files[key] = cached  # most recently used last
+            if cached[0] == sig:
+                return copy.deepcopy(cached[1]), "ok"
+    try:
+        raw = _read_bytes(path)
+    except FileNotFoundError:
+        return None, "missing"
+    except OSError:
+        return None, "error"
+    summary = _scan_history(raw, day)
+    del raw
+    if summary["bad"] and not summary["lines"]:
+        return None, "error"
+    with lock:
+        files.pop(key, None)
+        files[key] = (sig, summary)
+        while len(files) > _HISTORY_CACHE_MAX:
+            files.pop(next(iter(files)))
+    return copy.deepcopy(summary), "ok"
+
+
+def read_runtime_log(dt_root, lane_name, day):
+    """The lane's runtime log of the day as the report uses it.
+
+    source "history": the day file of runtime_log_history/, plus entries of
+    runtime_logs_*.json written after its last line (the engine's archive
+    write is best effort and comes just after that file's write), so a
+    stalled day file never makes today's log look older than it is.
+    source "recent": runtime_logs_*.json alone (last 300 entries), when the
+    day file is missing, empty or unreadable; status ok | missing | error as
+    read_json_file, except that a day file that exists but cannot be read
+    keeps the status at error when there is no other file either."""
+    recent, recent_status = read_json_file(os.path.join(dt_root, RUNTIME_LOG_FILES[lane_name]))
+    if recent_status == "ok" and not isinstance(recent, list):
+        recent, recent_status = None, "error"
+    history, history_status = read_runtime_history(runtime_history_path(dt_root, lane_name, day), day)
+    if history_status == "ok" and history["lines"]:
+        cutoff, prefix = history["last"], day.isoformat()
+        for entry in recent or []:
+            ts = _parse_ts(entry.get("timestamp")) if isinstance(entry, dict) else None
+            stamp = ts.strftime("%Y-%m-%d %H:%M:%S") if ts else ""
+            if not stamp.startswith(prefix) or stamp <= cutoff:
+                continue
+            _add_problem(history["groups"], entry, prefix)
+            history["last"] = max(history["last"], stamp)
+        return {"source": "history", "status": "ok", "entries": [], "groups": _finish_groups(history["groups"]),
+                "first": history["first"], "last": history["last"], "bad": history["bad"]}
+    result = {"source": "recent", "status": recent_status, "entries": recent or [], "history_error": False}
+    if history_status == "error":
+        result["history_error"] = True
+        if recent_status == "missing":
+            result["status"] = "error"
+    return result
 
 
 def date_options(today, days=HISTORY_DAYS):
@@ -827,11 +958,8 @@ def _collect_db(facts, db, mode, data_dir, uid, is_admin, day):
                 dt_root = os.path.join(data_root, "daytrade")
         facts["dt_root"] = dt_root
         if dt_root:
-            for lane, name in RUNTIME_LOG_FILES.items():
-                data, status = read_json_file(os.path.join(dt_root, name))
-                if status == "ok" and not isinstance(data, list):
-                    data, status = None, "error"
-                facts["runtime"][lane] = {"entries": data or [], "status": status}
+            for lane in RUNTIME_LOG_FILES:
+                facts["runtime"][lane] = read_runtime_log(dt_root, lane, day)
             state, status = read_json_file(os.path.join(dt_root, "live_state.json"))
             if status == "ok" and not isinstance(state, dict):
                 state, status = None, "error"
@@ -979,10 +1107,11 @@ def group_text(group):
 
 
 def runtime_window(entries, day):
-    """How the runtime log covers the day: full | partial | rotated | idle | empty.
+    """How runtime_logs_*.json covers the day: full | partial | rotated | idle | empty.
 
-    The engine keeps the last 300 entries, so a busy log starts mid-day and
-    a past date is usually rotated out."""
+    The engine keeps the last 300 entries there, so a busy log starts mid-day
+    and a past date is usually rotated out (the day file of
+    runtime_log_history/ has no such limit, see runtime_view)."""
     stamps = [ts for ts in (_parse_ts((e or {}).get("timestamp")) for e in entries or []) if ts]
     if not stamps:
         return "empty", ""
@@ -1003,26 +1132,49 @@ def runtime_last(entries):
     return max(stamps) if stamps else None
 
 
+def _add_problem(groups, entry, prefix):
+    """Count one runtime entry of the day (prefix = its date) when it is a
+    warning/error, grouped by level and cleaned message."""
+    if not isinstance(entry, dict) or not str(entry.get("timestamp", "")).startswith(prefix):
+        return
+    level = str(entry.get("level", "") or "").lower()
+    if level not in _RT_PROBLEM_LEVELS:
+        return
+    message = clean_message(entry.get("message"))
+    stamp = str(entry.get("timestamp"))
+    group = groups.setdefault((level, message), {"message": message, "count": 0, "first": stamp, "last": stamp,
+                                                 "events": set(), "symbols": set(), "source": "런타임 로그",
+                                                 "level": level})
+    group["count"] += 1
+    group["first"], group["last"] = min(group["first"], stamp), max(group["last"], stamp)
+    if entry.get("symbol"):
+        group["symbols"].add(str(entry.get("symbol")))
+
+
 def runtime_problems(entries, day):
     """Warnings/errors of the day grouped by message."""
     groups = {}
     prefix = day.isoformat()
     for entry in entries or []:
-        if not isinstance(entry, dict) or not str(entry.get("timestamp", "")).startswith(prefix):
-            continue
-        level = str(entry.get("level", "") or "").lower()
-        if level not in ("warning", "error"):
-            continue
-        message = clean_message(entry.get("message"))
-        stamp = str(entry.get("timestamp"))
-        group = groups.setdefault((level, message), {"message": message, "count": 0, "first": stamp, "last": stamp,
-                                                     "events": set(), "symbols": set(), "source": "런타임 로그",
-                                                     "level": level})
-        group["count"] += 1
-        group["first"], group["last"] = min(group["first"], stamp), max(group["last"], stamp)
-        if entry.get("symbol"):
-            group["symbols"].add(str(entry.get("symbol")))
+        _add_problem(groups, entry, prefix)
     return _finish_groups(groups)
+
+
+def runtime_view(runtime, day):
+    """(problem groups, window, window_at, last time) of a lane's runtime log
+    (read_runtime_log). The day file holds the whole day: its window is
+    full, and its counts are minimums (the engine writes the same message at
+    most once per 300 s)."""
+    if runtime.get("source") == "history":
+        groups = copy.deepcopy(runtime.get("groups") or [])
+        for group in groups:
+            group["count_is_min"] = True
+        return groups, "full", "", _parse_ts(runtime.get("last"))
+    if runtime.get("status") != "ok":
+        return [], runtime.get("status") or "missing", "", None
+    entries = runtime.get("entries") or []
+    window, window_at = runtime_window(entries, day)
+    return runtime_problems(entries, day), window, window_at, runtime_last(entries)
 
 
 # ------------------------------------------------------------- worker state
@@ -1219,6 +1371,29 @@ def _trimmed_reason(groups):
     return f"로그 정리로 반복 횟수를 알 수 없습니다: {group_text(trimmed[0])}" if trimmed else ""
 
 
+def _settle_trimmed_by_runtime(groups, rt_groups):
+    """Past day, whole-day runtime log: a trade_log line left with two rows
+    by the trim is a repeated failure when the runtime log has its line
+    ("<symbol> 주문 실패: <same message>", which the engine writes with each
+    DT_*_ERROR row) at least REPEATED_ERROR_MIN times; the count stays a
+    minimum. Fewer runtime lines settle nothing: the engine writes the same
+    line at most once per 300 s, so failures close together leave a single
+    line however many there were (12-02 PAPER 114800: three rows in 94 s,
+    one runtime line)."""
+    errors = {g["message"]: g for g in rt_groups if g.get("level") == "error"}
+    for group in _trimmed_groups(groups):
+        lines = {clean_message(f"{symbol} 주문 실패: {group['message']}") for symbol in group["symbols"]}
+        seen = [errors[line] for line in lines if line in errors]
+        count = sum(g["count"] for g in seen)
+        if count < REPEATED_ERROR_MIN:
+            continue
+        group.update(count=max(group["count"], count), count_is_min=True, maybe_trimmed=False,
+                     first=min([group["first"]] + [g["first"] for g in seen]),
+                     last=max([group["last"]] + [g["last"] for g in seen]))
+        group["first_hhmm"], group["last_hhmm"] = _hhmm(group["first"]), _hhmm(group["last"])
+    groups.sort(key=lambda g: (-g["count"], g["first"]))
+
+
 def _dt_positions(facts, market):
     positions, pending = [], []
     state = facts.get("state") or {}
@@ -1295,7 +1470,9 @@ def build_daytrade_lane(facts, market, day, now, is_today, calendar, is_admin, p
                  runtime "단타 신규 진입 차단" >= 3 times, or at least once
                  on a day without buys; today, a worker job in error.
     4. 확인 불가  a past day's error line left with two rows (the log trim
-                 keeps first and last, so 2 or many is unknown); today: the
+                 keeps first and last, so 2 or many is unknown), unless the
+                 day file of the runtime log has that failure 3+ times (then
+                 막힘, _settle_trimmed_by_runtime); today: the
                  runtime log is missing/unreadable, or has nothing today
                  although the market opened 15+ min ago; inside the session
                  the worker heartbeat (own worker state only) or the runtime
@@ -1306,6 +1483,10 @@ def build_daytrade_lane(facts, market, day, now, is_today, calendar, is_admin, p
                  out is 확인 불가 only without fills on a trading day.
     5. 동작      at least one fill that day.
     6. 대기      market closed / holiday / before open, or no signal.
+
+    Runtime log: the day file runtime_log_history/<ks|us>-<date>.jsonl when
+    there is one (the whole day; read_runtime_log), else runtime_logs_*.json
+    (last 300 entries: a partial or rotated day is said so).
     """
     lane_name = "daytrade_us" if market == "US" else "daytrade_ks"
     mode = facts["mode"]
@@ -1326,14 +1507,21 @@ def build_daytrade_lane(facts, market, day, now, is_today, calendar, is_admin, p
     lane["orders"] = orders[:MAX_LIST]
     error_groups = group_errors(error_rows, past=not is_today)
     runtime = facts["runtime"].get(lane_name) or {"entries": [], "status": "missing"}
-    rt_groups = runtime_problems(runtime["entries"], day) if runtime["status"] == "ok" else []
-    window, window_at = runtime_window(runtime["entries"], day) if runtime["status"] == "ok" else (runtime["status"], "")
+    rt_groups, window, window_at, last_log = runtime_view(runtime, day)
+    whole_day = runtime.get("source") == "history"
     lane["sources"]["runtime_log"] = window
+    lane["sources"]["runtime_log_file"] = "day" if whole_day else "recent"
     if window == "partial":
         # The engine keeps the last 300 entries: earlier ones of the day are gone.
         for group in rt_groups:
             group["count_is_min"] = True
         lane["notes"].append(f"런타임 로그는 {window_at} 이후만 남아 있습니다 (최근 300건 보관)")
+    if runtime.get("history_error"):
+        lane["notes"].append("하루치 런타임 로그 파일을 읽지 못해 최근 300건 파일로 판단했습니다")
+    if runtime.get("bad"):
+        lane["notes"].append(f"하루치 런타임 로그의 깨진 줄 {runtime['bad']}개는 건너뛰었습니다")
+    if whole_day and not is_today:
+        _settle_trimmed_by_runtime(error_groups, rt_groups)
     lane["problems"] = (error_groups + rt_groups)[:MAX_LIST]
     lane["positions"], lane["pending"] = _dt_positions(facts, market)
     view = worker_view(facts, lane_name, process)
@@ -1389,6 +1577,8 @@ def build_daytrade_lane(facts, market, day, now, is_today, calendar, is_admin, p
         return _set(lane, BLOCKED, blocks[0])
     trimmed = _trimmed_reason(error_groups)
     if trimmed:
+        if whole_day:
+            lane["notes"].append("하루치 런타임 로그로도 횟수를 정할 수 없습니다 (같은 오류는 5분에 한 번만 남습니다)")
         return _set(lane, UNKNOWN, trimmed)
 
     if not facts.get("dt_root"):
@@ -1413,8 +1603,7 @@ def build_daytrade_lane(facts, market, day, now, is_today, calendar, is_admin, p
         if view["known"]:
             beat = view["heartbeat"]
             reasons.append(_quiet("worker", beat, silence(beat, active, now), now, view["source"]))
-        last = runtime_last(runtime["entries"])
-        reasons.append(_quiet("runtime", last, silence(last, active, now), now))
+        reasons.append(_quiet("runtime", last_log, silence(last_log, active, now), now))
         reasons = [r for r in reasons if r]
         if reasons:
             if fill_note:

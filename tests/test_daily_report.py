@@ -142,6 +142,17 @@ class Env:
     def remove_runtime(self, mode, name):
         os.remove(os.path.join(self.dt_root(mode), name))
 
+    def history(self, mode, kind, day, entries, raw_text=None):
+        """runtime_log_history/<ks|us>-<date>.jsonl, one json.dumps line per
+        entry in text mode as the engine appends it (CRLF on Windows)."""
+        folder = os.path.join(self.dt_root(mode), "runtime_log_history")
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, f"{kind}-{day.isoformat()}.jsonl")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(raw_text if raw_text is not None
+                         else "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries))
+        return path
+
     def file(self, rel, payload):
         path = os.path.join(self.data, rel)
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -569,6 +580,7 @@ class ReadOnlyTests(unittest.TestCase):
     def test_build_changes_no_file(self):
         env = Env(self)
         env.logs["PAPER"] = [log("DT_KS_BUY", "2026-11-27 10:00:00", "A BUY 실행", "A", "BUY", 1, 100.0, "1")]
+        env.history("PAPER", "ks", DAY, [rt("2026-11-27 09:01:00", "단타 신규 진입 차단 (KS): 후보 없음", "warning")])
         env.write()
 
         def snapshot():
@@ -900,6 +912,178 @@ class LogVolumeAndTrimTests(unittest.TestCase):
         env = Env(self)
         item = lane(env.build(day=datetime.date(2026, 11, 20)), "infinite_buy:LIVE")
         self.assertTrue(any("MISMATCH" in n for n in item["notes"]))
+
+
+class RuntimeLogHistoryTests(unittest.TestCase):
+    """12-03: runtime_log_history/<ks|us>-<date>.jsonl is the whole day's
+    runtime log (engine, since 12-01); runtime_logs_*.json keep the last 300
+    entries and are used only without that day file."""
+    PAST = datetime.date(2026, 11, 26)
+    # The engine's new wording keeps the ENTRY_BLOCK_PREFIX.
+    BLOCK = "단타 신규 진입 차단 (KS 일반 추천 · 방향 추세는 별도): 품질 기준 미달 (1순위 KODEX 레버리지 vrev: 승률 25.00%)"
+    FAILED = "국내주식 SELL 주문 실패 [114800]: 모의투자 잔고내역이 없습니다. (qty=1329, price=0, order_type=MARKET, ord_dvsn=01)"
+
+    def blocks(self, day, count, start=(9, 1)):
+        first = datetime.datetime.combine(day, datetime.time(*start))
+        return [rt((first + datetime.timedelta(minutes=5 * i)).strftime("%Y-%m-%d %H:%M:%S"), self.BLOCK, "warning")
+                for i in range(count)]
+
+    def test_day_file_shows_the_whole_day_instead_of_the_last_300(self):
+        env = Env(self)
+        afternoon = [rt(f"2026-11-27 14:{m:02d}:00", "자동청산 감시 대상이 없습니다.") for m in range(0, 60, 5)]
+        env.runtime("LIVE", "runtime_logs_ks.json", afternoon)
+        item = lane(env.build(), "daytrade_ks:LIVE")
+        self.assertEqual(item["status"], report.WAITING)   # only the afternoon is left in the 300
+        self.assertIn("런타임 로그는 14:00 이후만 남아 있습니다 (최근 300건 보관)", item["notes"])
+
+        env.history("LIVE", "ks", DAY, [rt("2026-11-27 00:05:00", "국내 단타 자동순환 시작")] + self.blocks(DAY, 60) + afternoon)
+        item = lane(env.build(), "daytrade_ks:LIVE")
+        self.assertEqual(item["status"], report.BLOCKED)
+        self.assertTrue(item["reason"].startswith(self.BLOCK.split(" (1순위")[0]))
+        self.assertIn("최소 60회 (09:01~13:56)", item["reason"])
+        self.assertEqual(item["sources"], {"runtime_log": "full", "runtime_log_file": "day"})
+        self.assertFalse(any("300건" in n or "보관 범위 밖" in n for n in item["notes"]))
+
+        # A past day rotated out of the 300 is still in its day file.
+        env.runtime("LIVE", "runtime_logs_ks.json", [rt("2026-11-27 08:00:00", "오늘")])
+        env.history("LIVE", "ks", self.PAST, [rt("2026-11-26 00:03:00", "국내 단타 자동순환 시작")] + self.blocks(self.PAST, 3))
+        item = lane(env.build(day=self.PAST), "daytrade_ks:LIVE")
+        self.assertEqual(item["status"], report.BLOCKED)
+        self.assertIn("최소 3회 (09:01~09:11)", item["reason"])
+        self.assertFalse(any("보관 범위 밖" in n for n in item["notes"]))
+
+    def test_without_a_readable_day_file_the_300_file_is_used_as_before(self):
+        env = Env(self)
+        env.runtime("LIVE", "runtime_logs_ks.json", self.blocks(DAY, 3, start=(10, 10)))
+        env.history("LIVE", "ks", self.PAST, self.blocks(self.PAST, 5))   # another day's file
+
+        def check(*extra_notes):
+            item = lane(env.build(), "daytrade_ks:LIVE")
+            self.assertEqual(item["status"], report.BLOCKED)
+            self.assertIn("최소 3회 (10:10~10:20)", item["reason"])
+            self.assertIn("런타임 로그는 10:10 이후만 남아 있습니다 (최근 300건 보관)", item["notes"])
+            self.assertEqual(item["sources"]["runtime_log_file"], "recent")
+            for note in extra_notes:
+                self.assertIn(note, item["notes"])
+
+        check()
+        path = env.history("LIVE", "ks", DAY, [])     # created, no line written yet
+        check()
+        os.remove(path)
+        os.makedirs(path)                              # exists but cannot be read
+        check("하루치 런타임 로그 파일을 읽지 못해 최근 300건 파일로 판단했습니다")
+        # Unreadable is not "no log": without the 300 file it stays 읽지 못했습니다.
+        env.remove_runtime("LIVE", "runtime_logs_ks.json")
+        item = lane(env.build(), "daytrade_ks:LIVE")
+        self.assertEqual(item["status"], report.UNKNOWN)
+        self.assertIn("런타임 로그를 읽지 못했습니다", item["reason"])
+
+    def test_broken_lines_are_skipped(self):
+        env = Env(self)
+        lines = [json.dumps(e, ensure_ascii=False) for e in
+                 [rt("2026-11-26 00:03:00", "국내 단타 자동순환 시작")] + self.blocks(self.PAST, 3)]
+        raw = "\n".join(lines[:2] + ['{"timestamp": "2026-11-26 09:03:00", "level": "warning", "mess', "[1, 2]"] + lines[2:])
+        raw += '\n{"timestamp": "2026-11-26 23:59:59", "level": "warning", "message": "쓰는 중'   # being written
+        env.history("LIVE", "ks", self.PAST, None, raw_text=raw)
+        item = lane(env.build(day=self.PAST), "daytrade_ks:LIVE")
+        self.assertEqual(item["status"], report.BLOCKED)
+        self.assertIn("최소 3회 (09:01~09:11)", item["reason"])
+        self.assertIn("하루치 런타임 로그의 깨진 줄 2개는 건너뛰었습니다", item["notes"])
+        self.assertNotIn("쓰는 중", json.dumps(item, ensure_ascii=False))
+        # Nothing readable: an error, never an empty day.
+        env.history("LIVE", "ks", self.PAST, None, raw_text="{broken\n[1]\n")
+        item = lane(env.build(day=self.PAST), "daytrade_ks:LIVE")
+        self.assertEqual(item["sources"]["runtime_log_file"], "recent")
+        self.assertIn("하루치 런타임 로그 파일을 읽지 못해 최근 300건 파일로 판단했습니다", item["notes"])
+
+    def test_trimmed_error_line_with_the_day_file(self):
+        # 12-02 PAPER 114800: three sell failures in 94 s, trimmed to the first
+        # and last trade_log rows; the day file has one runtime line for them.
+        env = Env(self)
+        env.logs["PAPER"] = [
+            log("DT_KS_BUY1", "2026-11-26 10:00:00", "114800 BUY1 실행", "114800", "BUY", 1329, 1000.0, "1"),
+            log("DT_KS_SELL_FULL", "2026-11-26 15:10:00", "114800 SELL_FULL 실행", "114800", "SELL", 1329, 1010.0, "2"),
+            log("DT_KS_SELL_FULL_ERROR", "2026-11-26 15:11:48", self.FAILED, "114800", "ERROR"),
+            log("DT_KS_SELL_FULL_ERROR", "2026-11-26 15:13:22", self.FAILED, "114800", "ERROR")]
+        start = rt("2026-11-26 00:04:12", "국내 단타 자동순환 시작")
+        failure = rt("2026-11-26 15:11:48", f"114800 주문 실패: {self.FAILED}", "error", "114800")
+        hold = rt("2026-11-26 15:12:13", "114800 주문 보류: 최근 SELL_FULL 주문 실패 후 재시도 대기 중 (5초)", "warning", "114800")
+        env.history("PAPER", "ks", self.PAST, [start, failure, hold])
+        item = lane(env.build(day=self.PAST), "daytrade_ks:PAPER")
+        # One runtime line cannot tell 2 failures from 20: still 확인 불가, never 동작.
+        self.assertEqual(item["status"], report.UNKNOWN)
+        self.assertIn("로그 정리로 반복 횟수를 알 수 없습니다", item["reason"])
+        self.assertIn("하루치 런타임 로그로도 횟수를 정할 수 없습니다 (같은 오류는 5분에 한 번만 남습니다)", item["notes"])
+        self.assertEqual((item["buys"], item["sells"]), (1, 1))
+        self.assertEqual(item["sources"]["runtime_log_file"], "day")
+
+        # Failures that went on leave a runtime line at least every 5 min:
+        # three of them settle the trimmed line as a repeated failure.
+        later = [rt(f"2026-11-26 15:{m}:00", f"114800 주문 실패: {self.FAILED}", "error", "114800") for m in (17, 23)]
+        env.history("PAPER", "ks", self.PAST, [start, failure, hold] + later)
+        item = lane(env.build(day=self.PAST), "daytrade_ks:PAPER")
+        self.assertEqual(item["status"], report.BLOCKED)
+        self.assertEqual(item["reason"], "국내주식 SELL 주문 실패 [114800]: 모의투자 잔고내역이 없습니다. 최소 3회 (15:11~15:23)")
+        self.assertIn("차단 사유가 있는 날에도 체결 2건이 있었습니다", item["notes"])
+
+    def test_today_freshness_with_the_day_file(self):
+        env = Env(self)
+        env.worker("2026-11-27 14:59:00")
+        at_1500 = datetime.datetime(2026, 11, 27, 15, 0)
+        env.history("PAPER", "ks", DAY, [rt("2026-11-27 00:05:00", "시작"), rt("2026-11-27 09:05:00", "국내 단타 자동순환 시작")])
+        # The day file stopped at 09:05 (its write is best effort) while the
+        # engine kept logging: the later lines of the 300 file count.
+        env.runtime("PAPER", "runtime_logs_ks.json", [rt("2026-11-27 09:05:00", "국내 단타 자동순환 시작"),
+                                                      rt("2026-11-27 14:58:00", "국내 단타 자동순환 시작")])
+        item = lane(env.build(now=at_1500), "daytrade_ks:PAPER")
+        self.assertEqual((item["status"], item["reason"]), (report.WAITING, "장중 · 진입 신호 대기"))
+        self.assertEqual(item["sources"]["runtime_log_file"], "day")
+        env.runtime("PAPER", "runtime_logs_ks.json", [rt("2026-11-27 09:05:00", "국내 단타 자동순환 시작"), rt(
+            "2026-11-27 14:58:00", "A 주문 차단: KIS가 계좌 주문을 거부해 자동 주문을 정지했습니다 (14:58부터)", "warning")])
+        self.assertIn("계좌 거부", lane(env.build(now=at_1500), "daytrade_ks:PAPER")["reason"])
+        # Both quiet since 09:05: 끊겼습니다, as with the 300 file alone.
+        env.runtime("PAPER", "runtime_logs_ks.json", [rt("2026-11-26 23:00:00", "어제"), rt("2026-11-27 09:05:00", "국내 단타 자동순환 시작")])
+        item = lane(env.build(now=at_1500), "daytrade_ks:PAPER")
+        self.assertEqual(item["status"], report.UNKNOWN)
+        self.assertIn("런타임 로그가 09:05 이후 끊겼습니다", item["reason"])
+
+    def test_shared_paper_day_file_is_admin_only(self):
+        env = Env(self)
+        for mode in ("LIVE", "PAPER"):
+            env.history(mode, "ks", DAY, [rt("2026-11-27 09:00:00", "단타 신규 진입 차단 (KS): 관리자 정보", "warning")])
+        self.assertNotIn("관리자 정보", json.dumps(env.build(is_admin=False), ensure_ascii=False))
+        self.assertIn("관리자 정보", lane(env.build(), "daytrade_ks:PAPER")["reason"])
+
+    def test_summary_is_cached_until_the_file_changes(self):
+        folder = tempfile.mkdtemp(prefix="stock8-report-history-")
+        self.addCleanup(shutil.rmtree, folder, True)
+        path = os.path.join(folder, "ks-2026-11-26.jsonl")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in self.blocks(self.PAST, 2)))
+        reads = []
+        original = report._read_bytes
+        report._read_bytes = lambda p: reads.append(p) or original(p)
+        try:
+            first, status = report.read_runtime_history(path, self.PAST)
+            again, _ = report.read_runtime_history(path, self.PAST)
+            self.assertEqual((status, len(reads), first["lines"]), ("ok", 1, 2))
+            self.assertEqual(again, first)
+            again["groups"].clear()                     # a caller's copy is not the cache
+            with open(path, "a", encoding="utf-8") as handle:   # the engine appends
+                handle.write(json.dumps(self.blocks(self.PAST, 3)[2], ensure_ascii=False) + "\n")
+            grown, _ = report.read_runtime_history(path, self.PAST)
+            self.assertEqual((len(reads), grown["lines"]), (2, 3))
+            self.assertEqual(sum(g["count"] for g in grown["groups"].values()), 3)
+            for i in range(report._HISTORY_CACHE_MAX + 5):
+                other = os.path.join(folder, f"us-{i}.jsonl")
+                with open(other, "w", encoding="utf-8") as handle:
+                    handle.write(json.dumps(rt("2026-11-26 09:00:00", "x"), ensure_ascii=False) + "\n")
+                report.read_runtime_history(other, self.PAST)
+            self.assertLessEqual(len(report._HISTORY_CACHE["files"]), report._HISTORY_CACHE_MAX)
+            os.remove(path)
+            self.assertEqual(report.read_runtime_history(path, self.PAST), (None, "missing"))
+        finally:
+            report._read_bytes = original
 
 
 class OwnershipAndDamageTests(unittest.TestCase):
