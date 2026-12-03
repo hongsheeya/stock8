@@ -206,13 +206,15 @@ class RegimeFallbackExitWatchTests(unittest.TestCase):
 
     @staticmethod
     def _real_index(source="kis_minute", price_source="kis_domestic_quote", **bar_extra):
-        """069500 back under a real VWAP: closed 13:00-13:04 bucket 74,600 vs 74,702."""
+        """069500 back under a real VWAP: closed 13:00-13:04 bucket 74,600 vs 74,702.
+        Fetched at 13:05:10, after the bucket ended (_latest_snapshot stamps
+        fetched_at; without it only a later bar closes a bucket, 12-02)."""
         rows = [{"time": "09:00", "open": INDEX_OPEN, "close": INDEX_OPEN, "vwap": INDEX_OPEN},
                 {"time": "13:04", "open": 74_700, "close": 74_600, "vwap": 74_702}]
         if source:
             for row in rows:
                 row["bar_source"] = source
-        return ({"date": "2026-11-27", "bars": rows},
+        return ({"date": "2026-11-27", "bars": rows, "fetched_at": "2026-11-27 13:05:10"},
                 {"close": 74_550, "vwap": 74_702, "price_source": price_source, **bar_extra})
 
     def test_a_real_index_bar_below_vwap_still_exits(self):

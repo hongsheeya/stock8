@@ -832,19 +832,52 @@ class DomesticDaytradeEngine:
             return 0
         return max(0, min(30, self._safe_int(self._config("daytrade_regime_trend_signal_bar_min", "5"), 5)))
 
-    def _regime_closed_bar(self, bars, market, minutes):
+    # Bars fetched at least this long after their bucket ended count as final
+    # (the local clock and KIS's minute aggregation may trail by a second or
+    # two; 12-02 the closed bucket sat 3.9 won under its VWAP).
+    _REGIME_BAR_SETTLE_SEC = 3
+    # The process-level snapshot cache of _latest_snapshot.
+    _SNAPSHOT_CACHE_KEY = "_trading_snapshot_cache_v3"
+
+    @staticmethod
+    def _regime_fetched_second(fetched_at, today):
+        """Second of `today` (market clock, KS = KST) the bars were fetched;
+        -1 when unknown or not today."""
+        if isinstance(fetched_at, datetime.datetime):
+            fetched_at = fetched_at.strftime("%Y-%m-%d %H:%M:%S")
+        text = str(fetched_at or "")
+        if len(text) < 19 or text[:10] != str(today or "")[:10]:
+            return -1
+        try:
+            return int(text[11:13]) * 3600 + int(text[14:16]) * 60 + int(text[17:19])
+        except ValueError:
+            return -1
+
+    def _regime_closed_bar(self, bars, market, minutes, fetched_at=None):
         """The last 1-minute bar of the newest *complete* `minutes` bucket.
 
         Session bars carry the cumulative VWAP, so its close/vwap are the
-        bucket's. A bucket counts only when its last minute is in the data or
-        a later bar exists: 10-20 11:40 the session (reused up to 180 s) ended
-        at 11:37, the half-built 11:35 bucket was taken as closed, and 114800
-        was sold 75 s after its entry. None when bars carry no time."""
-        now_hm = self._regime_trend_clock(market)[1]
+        bucket's. KIS's newest minute bar is still forming, so a bucket counts
+        as closed only when
+          - a bar from a later minute is in the data, or
+          - its last minute is in the data and the bars were fetched after
+            the bucket ended (`fetched_at`, set by _latest_snapshot, plus
+            _REGIME_BAR_SETTLE_SEC).
+        10-20 11:40: the session (reused up to 180 s) ended at 11:37, the
+        half-built 11:35 bucket was taken as closed, and 114800 was sold 75 s
+        after its entry. 12-02 10:10:46 LIVE: the 229200 session fetched at
+        10:09:31 ended with the 10:09 bar still forming (12,420, above VWAP);
+        "its last minute is in the data" took the 10:05 bucket as closed, so
+        233740 was held at "+1.22% · VWAP 위" and stopped out at 10:12:07. The
+        finished 10:09 bar closed at 12,405, under its VWAP of 12,408.9 (PAPER,
+        on fresh bars, sold at 10:10:32). Without a fetch time (or on the US
+        clock) only a later bar closes a bucket. None when bars carry no time."""
+        today, now_hm = self._regime_trend_clock(market)
         try:
             now_bucket = (int(now_hm[:2]) * 60 + int(now_hm[3:5])) // minutes
         except ValueError:
             return None
+        fetched_second = -1 if self._is_us_market(market) else self._regime_fetched_second(fetched_at, today)
         last_of_bucket, latest_bucket, timed = {}, -1, False
         for row in bars:
             stamp = str(row.get("time") or "") or str(row.get("timestamp") or "")[11:16]
@@ -860,9 +893,43 @@ class DomesticDaytradeEngine:
             return None
         for bucket in sorted(last_of_bucket, reverse=True):
             minute, row = last_of_bucket[bucket]
-            if minute % minutes == minutes - 1 or latest_bucket > bucket:
+            if latest_bucket > bucket:
+                return row
+            bucket_end = (bucket + 1) * minutes * 60
+            if minute % minutes == minutes - 1 and fetched_second >= bucket_end + self._REGIME_BAR_SETTLE_SEC:
                 return row
         return None
+
+    def _expire_index_bars_before_bucket(self, proxy, market, minutes):
+        """Drop the cached index dataset when it was fetched before the newest
+        `minutes` bucket ended, so this pass fetches the finished bucket.
+
+        _latest_snapshot reuses a dataset for up to 180 s. 12-02 LIVE: the
+        229200 bars fetched at 10:09:31 were still in use at 10:10:46, and
+        only a fresh fetch shows the finished 10:09 bar. Once per bucket per
+        index (the refetched dataset is newer than the bucket end). KS only;
+        US judges the live price. True when the entry was dropped."""
+        if minutes <= 0 or self._is_us_market(market):
+            return False
+        try:
+            now = self._now()
+            minute_of_day = now.hour * 60 + now.minute
+            settled = now.replace(hour=0, minute=0, second=0, microsecond=0) + datetime.timedelta(
+                minutes=minute_of_day // minutes * minutes, seconds=self._REGIME_BAR_SETTLE_SEC)
+            if now < settled:
+                return False
+            cache = getattr(sys, self._SNAPSHOT_CACHE_KEY, None)
+            key = f"{proxy}.{market}"
+            entry = cache.get(key) if isinstance(cache, dict) else None
+            if not isinstance(entry, dict):
+                return False
+            fetched = entry.get("dataset_ts", entry.get("ts"))
+            if fetched is None or fetched >= settled:
+                return False
+            cache.pop(key, None)
+            return True
+        except Exception:
+            return False
 
     def _regime_trend_view(self, symbol, market=None):
         """Where the index behind a direction ETF stands: move from its open and
@@ -872,6 +939,8 @@ class DomesticDaytradeEngine:
         side, proxy = self._regime_trend_pairs(market)[str(symbol).strip().upper()]
         params = self._regime_trend_params(market)
         view = {"side": side, "proxy": proxy, "ok": False, "trend": False, "reversed": False}
+        minutes = self._regime_signal_bar_minutes(market)
+        self._expire_index_bars_before_bucket(proxy, market, minutes)
         try:
             session, bar = self._latest_snapshot(proxy, market=market)
         except Exception as exc:
@@ -900,9 +969,8 @@ class DomesticDaytradeEngine:
         # from Yahoo bars that stop at 15:00, before the closing auction.
         prev_close = self._safe_float((bar or {}).get("quote_prev_close", 0), 0) or self._safe_float((session or {}).get("prev_close", 0), 0)
         gap_pct = round((day_open / prev_close - 1) * 100, 3) if prev_close > 0 and day_open > 0 else None
-        minutes = self._regime_signal_bar_minutes(market)
         if minutes > 0:
-            closed = self._regime_closed_bar(bars, market, minutes)
+            closed = self._regime_closed_bar(bars, market, minutes, fetched_at=(session or {}).get("fetched_at"))
             if closed is not None and self._safe_float(closed.get("vwap", 0), 0) > 0:
                 close = self._safe_float(closed.get("close", 0), 0)
                 vwap = self._safe_float(closed.get("vwap", 0), 0)
@@ -1712,6 +1780,23 @@ class DomesticDaytradeEngine:
         import re as _re
         text = _re.sub(r"[A-Za-z]:[\\/][^\s'\"]*", "<경로>", str(text or ""))
         return _re.sub(r"\d{8,}", "****", text)
+
+    def _entry_gate_scope(self, market="KS"):
+        """What the recommendation gate's "단타 신규 진입 차단 (...)" covers.
+
+        The gate empties only the recommended scalping candidates; the auto
+        cycle adds the direction trend ETFs afterwards on their own rule
+        (_with_regime_trend_candidates). 12-02: the daily report showed "국내
+        단타 막힘" on a day with direction trend fills. Text only. Where the
+        trend rule does not run (off, or US entries off) just the market."""
+        market = "US" if self._is_us_market(market) else "KS"
+        try:
+            trend = self._regime_trend_enabled(market)
+            if trend and market == "US":
+                trend = str(self._config("daytrade_us_entries_enabled", "true") or "true").strip().lower() != "false"
+        except Exception:
+            trend = False
+        return f"{market} 일반 추천 · 방향 추세는 별도" if trend else market
 
     def _cash_read_block(self, candidate_payload, market="KS"):
         """Stop message when the budget is 0 because the KIS cash reads failed
@@ -8079,7 +8164,7 @@ class DomesticDaytradeEngine:
             guard_reason = str(quality_guard.get("block_reason", "") or "") or " / ".join(quality_guard.get("issues", [])[:3])
             if guard_reason == "":
                 guard_reason = "실주문 가능한 V-REV 후보가 없어 신규 진입을 차단했습니다."
-            self._append_runtime_log("warning", f"단타 신규 진입 차단 ({market}): {guard_reason}", meta=quality_guard, dedup_sec=300)
+            self._append_runtime_log("warning", f"단타 신규 진입 차단 ({self._entry_gate_scope(market)}): {guard_reason}", meta=quality_guard, dedup_sec=300)
             category = str(quality_guard.get("block_category", "") or "")
             filtered_counts = quality_guard.get("filtered_counts")
             excluded_by_price.append({
@@ -8563,7 +8648,9 @@ class DomesticDaytradeEngine:
         exec() 재실행/클래스 재생성에도 캐시 유지.
         """
         import sys as _sys
-        _SNAP_KEY = "_trading_snapshot_cache_v3"
+        # One key with _expire_index_bars_before_bucket: if they drift apart the
+        # bucket refetch silently stops and VWAP exits wait for the 180 s reuse.
+        _SNAP_KEY = self._SNAPSHOT_CACHE_KEY
         _SNAP_TTL = 12.0
         cache_key = f"{symbol}.{market}"
         now = self._now()
@@ -8755,6 +8842,11 @@ class DomesticDaytradeEngine:
             bars = session.get("bars", [])
             if len(bars) == 0:
                 raise Exception("라이브 시그널에 사용할 장중 바가 없습니다.")
+            # When these bars were fetched: the newest KIS bar is the minute
+            # still forming and the session is reused for up to 180 s, so
+            # _regime_closed_bar needs it (12-02). A copy: Yahoo sessions are
+            # shared through Daytrade._DATASET_CACHE.
+            session = {**session, "fetched_at": now.strftime("%Y-%m-%d %H:%M:%S")}
             # Real-time KIS bars end with the minute still forming: its
             # volume is partial, so volume-surge tests almost never passed.
             # Backtests judge closed bars; the quote below supplies the price.
