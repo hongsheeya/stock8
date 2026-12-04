@@ -7183,8 +7183,10 @@ class DomesticDaytradeEngine:
         broker fill or cancel ("" when none). 12-05 re-review: PAPER SMX kept
         stop-loss 0000035699 (159 shares) open, and "선택 종목 모의청산" would
         have sent a second 159-share sell over it. Nothing is cancelled or
-        re-sent here; the user decides after checking the order."""
-        for prefix, label in (("pending_sell", "매도"), ("pending_buy", "매수")):
+        re-sent here; the user decides after checking the order. A pending
+        buy does not block it: the sell covers only shares already held, and
+        refusing it would leave no way out while a BUY2 rests in a fall."""
+        for prefix, label in (("pending_sell", "매도"),):
             order_no = str(state.get(prefix + "_order_no", "") or "").strip()
             if not order_no:
                 continue
@@ -7197,6 +7199,17 @@ class DomesticDaytradeEngine:
 
     def _manual_sell_locked(self, symbol, market, seed, name, strategy_id, qty):
         state = self._state_for(symbol, market=market, seed=seed, name=name, strategy_id=strategy_id)
+        if str(state.get("pending_sell_order_no", "") or "").strip():
+            # Look once before refusing: a sell the broker already filled or
+            # cancelled is settled here instead of blocking the manual sell
+            # (domestic pendings never expire). No current price is passed, so
+            # this never requests a cancel; a failed query keeps it pending.
+            try:
+                outcome = self._sync_pending_sell(state, symbol, market)
+            except Exception:
+                outcome = "open"
+            if outcome in ("filled", "cancelled"):
+                self._store_state(state)
         blocked = self._manual_sell_pending_reason(state, symbol)
         if blocked:
             self._append_runtime_log("warning", blocked, symbol=symbol, market=str(market or "KS").upper(), dedup_sec=60)

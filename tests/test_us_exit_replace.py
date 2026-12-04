@@ -966,12 +966,34 @@ class ManualSellPendingTests(_Base):
         self.assertEqual((state["position_qty"], state["pending_sell_order_no"]), (159, "0000035699"))
         self.assertTrue(any(level == "warning" and "수동 매도를 내지 않습니다" in message for level, message in self.logs))
 
-    def test_a_pending_us_buy_refuses_it_too(self):
+    def test_a_pending_us_buy_does_not_block_selling_held_shares(self):
+        # Order-safety review 3: a resting BUY2 must not leave the user without
+        # a way out in a fall; the sell covers only the 159 shares held.
         engine = self.manual(pending_sell_order_no="", pending_sell_qty=0, pending_sell_type="",
                              pending_buy_order_no="0000036100", pending_buy_qty=20, pending_buy_action="BUY2")
-        with self.assertRaisesRegex(Exception, r"기존 매수 주문 0000036100\(BUY2 · 20주\)"):
+        result = engine.manual_sell("SMX", market="US", seed=1000, strategy_id="us_premarket")
+        self.assertTrue(result["executed"])
+        self.broker.sell_order.assert_called_once()
+        self.assertEqual(self.broker.sell_order.call_args[0][:2], ("SMX", 159))
+
+    def test_a_sell_the_broker_already_closed_is_settled_and_the_manual_sell_goes_out(self):
+        # The pending record is stale: the broker shows the stop-loss cancelled
+        # (expired day order), so it is cleared instead of blocking.
+        engine = self.manual()
+        self.rows = [_row(status="CANCELLED")]
+        result = engine.manual_sell("SMX", market="US", seed=1000, strategy_id="us_premarket")
+        self.assertTrue(result["executed"])
+        self.broker.sell_order.assert_called_once()
+        self.broker.cancel_overseas_order.assert_not_called()
+        self.assertEqual(self.state()["pending_sell_order_no"], "")
+
+    def test_a_failed_look_keeps_refusing(self):
+        engine = self.manual()
+        self.broker.get_overseas_order_history.side_effect = TimeoutError("timeout")
+        with self.assertRaisesRegex(Exception, r"체결·취소 확인 대기 중"):
             engine.manual_sell("SMX", market="US", seed=1000, strategy_id="us_premarket")
         self.broker.sell_order.assert_not_called()
+        self.assertEqual(self.state()["pending_sell_order_no"], "0000035699")
 
     def test_without_a_pending_order_the_manual_sell_goes_out_as_before(self):
         engine = self.manual(pending_sell_order_no="", pending_sell_qty=0, pending_sell_type="", pending_sell_placed_at="")
@@ -1004,10 +1026,26 @@ class ManualSellPendingTests(_Base):
             lock.release()
         self.broker.sell_order.assert_not_called()
 
-    def test_a_pending_domestic_order_refuses_the_manual_sell(self):
+    def test_a_pending_domestic_buy_does_not_block_the_manual_sell(self):
+        state = dict(symbol="005930", market="KS", name="삼성전자", strategy_id="vrev", seed=5000000.0,
+                     position_qty=10, avg_price=70000.0, orders=[],
+                     pending_buy_order_no="0001234", pending_buy_qty=5, pending_buy_action="BUY2")
+        engine, saved = _engine_with_state({"005930.KS": state}, [])
+        engine._feature_enabled = lambda: True
+        engine._hard_locked = lambda: False
+        engine._append_runtime_log = lambda *_a, **_k: None
+        engine._current_price = lambda *_a, **_k: 70000.0
+        engine._log_execution = Mock()
+        engine.signal_status = Mock(return_value={})
+        broker = Mock()
+        broker.sell_domestic_order.return_value = {"order_no": "0005555"}
+        engine._broker = lambda: broker
+        engine.manual_sell("005930", market="KS")
+        broker.sell_domestic_order.assert_called_once()
+        self.assertEqual(broker.sell_domestic_order.call_args[0][:2], ("005930", 10))
+
+    def test_a_pending_domestic_sell_refuses_the_manual_sell(self):
         cases = (
-            (dict(pending_buy_order_no="0001234", pending_buy_qty=5, pending_buy_action="BUY2"),
-             r"005930 기존 매수 주문 0001234\(BUY2 · 5주\)의 체결·취소 확인 대기 중"),
             (dict(pending_sell_order_no="0004321", pending_sell_qty=10, pending_sell_type="SELL_STOP_LOSS"),
              r"005930 기존 매도 주문 0004321\(SELL_STOP_LOSS · 10주\)의 체결·취소 확인 대기 중"),
         )
