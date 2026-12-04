@@ -33,11 +33,14 @@ class ReconcileExpiryTests(unittest.TestCase):
                 "orders": [{"order_no": "0000043756", "timestamp": placed_at, "action": "SELL_FULL", "status": "ACCEPTED_UNVERIFIED"}]}
 
     def test_us_pending_from_a_finished_session_is_settled(self):
-        stored = {"SPCX.US": self.us_state("2026-10-21 23:06:11")}   # 11.4 h ago: session may still be settling
+        # Placed 23:06 KST = 10:06 EDT. A US day order cannot fill after 20:00
+        # ET; 30 minutes later (09:30 KST) its session is over (12-05: was 18 h).
+        stored = {"SPCX.US": self.us_state("2026-10-21 23:06:11")}
         engine, broker = self.engine_with(stored)
+        engine._now = lambda: datetime.datetime(2026, 10, 22, 9, 29)   # 20:29 ET: may still be settling
         engine.reconcile_order_history()
         self.assertEqual(stored["SPCX.US"]["pending_sell_order_no"], "0000043756")
-        stored["SPCX.US"] = self.us_state("2026-10-21 16:00:00")      # 18.5 h ago: definitely over
+        engine._now = lambda: NOW                                      # 21:30 ET: over
         engine.reconcile_order_history()
         self.assertEqual(stored["SPCX.US"]["pending_sell_order_no"], "")
         self.assertEqual(stored["SPCX.US"]["orders"][0]["status"], "EXPIRED_UNVERIFIED")

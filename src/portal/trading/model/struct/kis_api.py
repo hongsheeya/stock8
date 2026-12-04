@@ -613,12 +613,16 @@ class KisApi:
                 if qty <= 0:
                     raise ValueError(f"Order quantity must be greater than zero ({qty_key})")
     @contextmanager
-    def request_options(self, timeout=None, retries=None):
+    def request_options(self, timeout=None, retries=None, fresh=None):
+        """fresh=True: GETs inside skip the PAPER read cache (the answer still
+        refreshes it). Nested options inherit it unless they set it."""
         prev_timeout = getattr(_REQUEST_OPTIONS, "timeout", None)
         prev_retries = getattr(_REQUEST_OPTIONS, "retries", None)
         prev_deadline = getattr(_REQUEST_OPTIONS, 'deadline', None)
+        prev_fresh = bool(getattr(_REQUEST_OPTIONS, 'fresh', False))
         _REQUEST_OPTIONS.timeout = timeout
         _REQUEST_OPTIONS.retries = retries
+        _REQUEST_OPTIONS.fresh = prev_fresh if fresh is None else bool(fresh)
         if timeout is not None:
             deadline = time.monotonic() + max(0.01, float(timeout))
             _REQUEST_OPTIONS.deadline = min(prev_deadline, deadline) if prev_deadline is not None else deadline
@@ -628,6 +632,7 @@ class KisApi:
             _REQUEST_OPTIONS.timeout = prev_timeout
             _REQUEST_OPTIONS.retries = prev_retries
             _REQUEST_OPTIONS.deadline = prev_deadline
+            _REQUEST_OPTIONS.fresh = prev_fresh
 
     def _rate_limit_wait(self):
         """API 호출 간 최소 간격 보장 (초당 호출 수 제한)"""
@@ -740,7 +745,7 @@ class KisApi:
             scope = self._readiness_scope()
             cache_key = json.dumps([scope, path, tr_id, params or {}], ensure_ascii=False, sort_keys=True, default=str)
             with KisApi._paper_get_cache_lock:
-                cached = KisApi._paper_get_cache.get(cache_key)
+                cached = None if getattr(_REQUEST_OPTIONS, 'fresh', False) else KisApi._paper_get_cache.get(cache_key)
                 ttl = 300.0 if "/overseas-" in path and self._us_market_quiet() else 20.0
                 if isinstance(cached, dict) and (time.monotonic() - float(cached.get("ts", 0) or 0)) < ttl:
                     _CALL_COUNTS["hits"] += 1
