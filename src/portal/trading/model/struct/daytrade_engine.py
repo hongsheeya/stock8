@@ -1,6 +1,7 @@
 # =============================================================================
 # Domestic Daytrade Live Engine Blueprint
 # =============================================================================
+import copy
 import datetime
 import json
 import math
@@ -1490,16 +1491,20 @@ class DomesticDaytradeEngine:
         if sync_broker:
             self._sync_broker_positions()
         state = self._state_for(symbol, market=market, seed=seed, name=name, strategy_id=strategy_id)
+        us = market == "US"  # a US sync stores itself; the pass ends in _store_signal_state
         if state.get("pending_buy_order_no"):
             self._sync_pending_buy(state, symbol, market)
-            self._store_state(state)
+            if not us:
+                self._store_state(state)
         if state.get("pending_sell_order_no"):
             # 10-19 LIVE: a 122630 market sell was not confirmed at submit time
             # and the broker sync then zeroed the position. The exit watch only
             # reconciles held slots, so the pending sell blocked the ETF for
             # the rest of the day. Reconcile it here as well.
             self._sync_pending_sell(state, symbol, market)
-            self._store_state(state)
+            if not us:
+                self._store_state(state)
+        us_marks = self._us_order_marks(state) if us else None
         session, bar = self._latest_snapshot(symbol, market=market)
         bar = bar or {}
         price = self._safe_float(bar.get("close", 0), 0)
@@ -1570,7 +1575,7 @@ class DomesticDaytradeEngine:
         if price > 0:
             state["last_price"] = price
         return dict(state=state, signal=signal, profile=self._profile_for(symbol, strategy_id, market),
-                    bar=bar, session=session or {}, feature_snapshot={"regime_view": view})
+                    bar=bar, session=session or {}, feature_snapshot={"regime_view": view}, us_order_marks=us_marks)
 
     def _with_regime_trend_candidates(self, rows, payload, market="KS"):
         """PAPER: every pass, evaluate the direction ETFs with the trend rule
@@ -1693,7 +1698,9 @@ class DomesticDaytradeEngine:
         state = self._state_for(symbol, market=market, seed=seed, name=name, strategy_id=strategy_id)
         if state.get("pending_buy_order_no"):
             self._sync_pending_buy(state, symbol, market)
-            self._store_state(state)
+            if market != "US":  # a US sync stores itself; the pass ends in _store_signal_state
+                self._store_state(state)
+        us_marks = self._us_order_marks(state) if market == "US" else None
         params = self._momentum_params(market)
         frame = self._momentum_frame(symbol, market)
         bar = (frame or {}).get("bar", {}) or {}
@@ -1758,7 +1765,8 @@ class DomesticDaytradeEngine:
         if price > 0:
             state["last_price"] = price
         return dict(state=state, signal=signal, profile=self._profile_for(symbol, strategy_id, market),
-                    bar=bar, session=(frame or {}).get("session", {}) or {}, feature_snapshot={})
+                    bar=bar, session=(frame or {}).get("session", {}) or {}, feature_snapshot={},
+                    us_order_marks=us_marks)
 
     _RULE_STRATEGIES = {
         "KS": {"vrev", "volume_breakout"},
@@ -2220,18 +2228,22 @@ class DomesticDaytradeEngine:
     def _us_et_now(self):
         """Now in ET. Never raises: stop-loss and flatten checks depend on it,
         and _is_us_dst() builds a ZoneInfo outside any try."""
-        now = self._now()
+        return self._us_et_from_kst(self._now())
+
+    def _us_et_from_kst(self, moment):
+        """A KST moment in ET: aware with tz data, else the naive ET wall time
+        by the DST rule (the same kind _us_et_now returns). Never raises."""
         if ZoneInfo is not None:
             try:
-                aware = now if now.tzinfo else now.replace(tzinfo=ZoneInfo("Asia/Seoul"))
+                aware = moment if moment.tzinfo else moment.replace(tzinfo=ZoneInfo("Asia/Seoul"))
                 return aware.astimezone(ZoneInfo("America/New_York"))
             except Exception:
                 pass
         try:
-            dst = self._us_dst_by_rule(now)
+            dst = self._us_dst_by_rule(moment)
         except Exception:
             dst = False
-        return now - datetime.timedelta(hours=13 if dst else 14)
+        return moment - datetime.timedelta(hours=13 if dst else 14)
 
     @staticmethod
     def _us_dst_by_rule(now_kst):
@@ -2373,6 +2385,15 @@ class DomesticDaytradeEngine:
         state.pop("pending_sell_cancel_error", None)
         state.pop("pending_sell_position_before", None)
         state.pop("pending_sell_entry_avg", None)
+        # US exit cancel/replace bookkeeping (_us_exit_replace_check).
+        state.pop("pending_sell_limit_price", None)
+        state.pop("pending_sell_below_limit_since", None)
+        state.pop("pending_sell_forced", None)
+        state.pop("pending_sell_replaces", None)
+        state.pop("pending_sell_cancel_seen_at", None)
+        state.pop("pending_sell_cancel_seen_filled", None)
+        for key in self._US_EXIT_HOLD_KEYS:
+            state.pop(key, None)
 
     @staticmethod
     def _clear_pending_buy(state):
@@ -2416,7 +2437,10 @@ class DomesticDaytradeEngine:
         us_pending = [(key, state) for key, state in state_map.items()
                       if self._is_us_market(state.get("market", "KS"))
                       and (state.get("pending_buy_order_no") or state.get("pending_sell_order_no"))]
-        for key, snapshot in us_pending[:max_dates]:
+        # Every US pending order, not the first max_dates: the expiry below
+        # runs only here, and an order left out of the pass kept its symbol's
+        # exits waiting (12-05 review). They are few; each read is capped at 5 s.
+        for key, snapshot in us_pending:
             for side, prefix in (("BUY", "pending_buy"), ("SELL", "pending_sell")):
                 original = snapshot.get(prefix + "_order_no")
                 if not original:
@@ -2424,25 +2448,13 @@ class DomesticDaytradeEngine:
                 # Query without the lock, then apply to the current state under
                 # it. Merging fields of a snapshot dropped the settlement
                 # (realized P&L, holdings, last exit) and kept cleared keys.
+                symbol = snapshot.get("symbol", "")
                 try:
-                    matched = self._query_us_pending_order(snapshot, snapshot.get("symbol", ""), side)
+                    matched = self._query_us_pending_order(snapshot, symbol, side)
                 except Exception:
                     matched = None
-                with self._global_lock("state_io"):
-                    current = self._load_state_map()
-                    state = current.get(key, {})
-                    if not self._same_order_no(state.get(prefix + "_order_no"), original):
-                        continue
-                    outcome = self._apply_us_pending_evidence(state, state.get("symbol", ""), side, original, matched) \
-                        if matched else "open"
-                    if outcome == "open" and self._us_pending_session_over(state.get(prefix + "_placed_at", "")):
-                        # 10-22: a SPCX sell from 23:06 stayed "pending" with no
-                        # position left, and every minute re-queried 3 exchanges
-                        # (168 calls/h, 33 timeouts). US orders are day orders, so
-                        # 18 h after placement its session is over: settle it.
-                        self._expire_us_pending(state, prefix, original)
-                    current[key] = state
-                    self._save_state_map(current)
+                balance = self._us_cancel_balance_probe(snapshot, symbol, side, original, matched) if matched else None
+                if self._us_pending_followup(key, prefix, side, original, matched, balance) != "moved":
                     updated += 1
         # Oldest unresolved dates first so historical sells do not starve.
         cursor = int(getattr(sys, "_stock8_reconcile_date_cursor", 0)) % max(1, len(dates))
@@ -2499,14 +2511,33 @@ class DomesticDaytradeEngine:
         self._fs().write.json(f"{self._data_root()}/reconciliation.json", result)
         return result
 
+    _US_PENDING_LAST_FILL_ET_HOUR = 20   # after-hours end: no US day order fills later
+    _US_PENDING_EXPIRY_GRACE_MIN = 30
+
     def _us_pending_session_over(self, placed_at, hours=18):
-        """A US day order is done once its session is: 18 h after placement
-        covers pre-market through after-hours."""
+        """Whether a pending US day order's session is over: 30 minutes past
+        the first 20:00 ET (after-hours end) after its placement, or 18 h
+        after placement, whichever comes first.
+
+        12-05 review: with the 18 h rule alone an exit placed at 15:40 ET that
+        the history never listed held the symbol's stop-loss until 09:40 ET
+        the next day, past the next open. A US day order cannot fill after
+        20:00 ET, so it is now settled before the next session."""
         try:
             placed = datetime.datetime.strptime(str(placed_at or "")[:19], "%Y-%m-%d %H:%M:%S")
         except ValueError:
             return False
-        return (self._now().replace(tzinfo=None) - placed).total_seconds() > hours * 3600
+        if (self._now().replace(tzinfo=None) - placed).total_seconds() > hours * 3600:
+            return True
+        try:
+            placed_et = self._us_et_from_kst(placed)
+            # Wall-clock 20:00 ET: with tz data the offset follows DST.
+            cutoff = placed_et.replace(hour=self._US_PENDING_LAST_FILL_ET_HOUR, minute=0, second=0, microsecond=0)
+            if placed_et >= cutoff:
+                cutoff += datetime.timedelta(days=1)
+            return self._us_et_now() >= cutoff + datetime.timedelta(minutes=self._US_PENDING_EXPIRY_GRACE_MIN)
+        except Exception:
+            return False  # the 18 h rule above still applies
 
     def _expire_us_pending(self, state, prefix, order_no):
         for order in state.get("orders", []) or []:
@@ -2660,21 +2691,216 @@ class DomesticDaytradeEngine:
             )
         return True
 
-    def _sync_us_pending_order(self, state, symbol, side):
-        """Broker cumulative evidence only; no inferred fills, automatic
-        cancellation, or retries on an empty query. Keeping the order pending
-        prevents replacement orders during ambiguity."""
+    def _sync_us_pending_order(self, state, symbol, side, persist=True):
+        """Broker cumulative evidence only: no inferred fills and no retries on
+        an empty query. Keeping the order pending prevents replacement orders
+        during ambiguity. This sync never cancels. The one automatic cancel of
+        a US order is the exit watch's, for an exit resting above the market
+        (_us_exit_replace_check), and even then only a broker row read here
+        (or by that check) releases the order.
+
+        persist: the row is applied to the stored state under the state lock,
+        only while that still waits for this order, and `state` (the caller's
+        earlier copy, often read without the order lock) takes exactly what
+        changed. Applying it to the copy and storing the copy whole could undo
+        a replacement order or cancel attempts the exit watch saved meanwhile
+        (12-05 review). persist=False applies it to `state` alone: the MOC
+        probe, whose order is not a pending_* field of the stored state."""
         prefix = "pending_buy" if side == "BUY" else "pending_sell"
         order_no = str(state.get(prefix + "_order_no", "") or "")
         if not order_no:
             return "none"
         try:
-            matched = self._query_us_pending_order(state, symbol, side)
+            matched = self._us_pending_row(state, symbol, side)
         except Exception:
             return "open"
         if not matched:
             return "open"
-        return self._apply_us_pending_evidence(state, symbol, side, order_no, matched)
+        balance = self._us_cancel_balance_probe(state, symbol, side, order_no, matched)
+        if persist:
+            outcome = self._apply_us_pending_evidence_stored(state, symbol, side, order_no, matched, balance=balance)
+        else:
+            outcome = self._apply_us_pending_evidence(state, symbol, side, order_no, matched, balance=balance)
+        return "open" if outcome == "confirming" else outcome
+
+    _US_ABSENT = object()
+    # The exit watch's cancel check reads the order's broker row; the signal
+    # sync of the same pass (execute_live) takes that row instead of reading
+    # the history again: same thread, once, within 10 s (12-05 review).
+    _US_ROW_HANDOFF = {}
+    _US_ROW_HANDOFF_LOCK = threading.Lock()
+    _US_ROW_HANDOFF_SEC = 10
+
+    def _us_row_handoff_key(self, symbol, side, order_no):
+        try:
+            scope = self._state_path()
+        except Exception:
+            scope = ""
+        return (threading.get_ident(), scope, str(symbol or "").strip().upper(), side,
+                self._normalized_order_no(order_no))
+
+    def _us_row_handoff_put(self, symbol, side, order_no, row):
+        now = self._now().replace(tzinfo=None)
+        cls = type(self)
+        with cls._US_ROW_HANDOFF_LOCK:
+            book = cls._US_ROW_HANDOFF
+            for stale in [key for key, (stamp, _row) in book.items()
+                          if not 0 <= (now - stamp).total_seconds() <= cls._US_ROW_HANDOFF_SEC]:
+                book.pop(stale, None)
+            book[self._us_row_handoff_key(symbol, side, order_no)] = (now, copy.deepcopy(row))
+
+    def _us_pending_row(self, state, symbol, side):
+        """This pending order's broker row (None if not listed): the one the
+        cancel check read moments ago in this pass, else a new read. Raises
+        on a failed read."""
+        prefix = "pending_buy" if side == "BUY" else "pending_sell"
+        cls = type(self)
+        with cls._US_ROW_HANDOFF_LOCK:
+            handed = cls._US_ROW_HANDOFF.pop(
+                self._us_row_handoff_key(symbol, side, state.get(prefix + "_order_no")), None)
+        if handed is not None:
+            age = (self._now().replace(tzinfo=None) - handed[0]).total_seconds()
+            if 0 <= age <= cls._US_ROW_HANDOFF_SEC:
+                return copy.deepcopy(handed[1])
+        return self._query_us_pending_order(state, symbol, side)
+
+    def _apply_us_pending_evidence_stored(self, state, symbol, side, order_no, matched, balance=None):
+        """_apply_us_pending_evidence on the stored state; see _sync_us_pending_order."""
+        prefix = "pending_buy" if side == "BUY" else "pending_sell"
+        key = self._state_key(state.get("symbol") or symbol, state.get("market") or "US")
+        with self._global_lock("state_io"):
+            current = self._load_state_map() or {}
+            live = current.get(key)
+            if not isinstance(live, dict):
+                # Nothing stored for the symbol (a state the caller built).
+                return self._apply_us_pending_evidence(state, symbol, side, order_no, matched, balance=balance)
+            if not self._same_order_no(live.get(prefix + "_order_no"), order_no):
+                return "open"  # another pass already moved this order on; its result stands
+            before = copy.deepcopy(live)
+            outcome = self._apply_us_pending_evidence(live, symbol, side, order_no, matched, balance=balance)
+            if live != before:
+                current[key] = live
+                self._save_state_map(current)
+        absent = self._US_ABSENT
+        for name in set(before) | set(live):
+            if name not in live:
+                state.pop(name, None)
+            elif before.get(name, absent) != live[name]:
+                state[name] = copy.deepcopy(live[name])
+        return outcome
+
+    def _us_pending_followup(self, key, prefix, side, order_no, matched, balance=None):
+        """Settle one pending US order on the stored state, under the state lock.
+
+        The broker row (None: not listed, or the read failed) goes through the
+        same evidence path as every sync. If the order is still open and its
+        session is over (_us_pending_session_over) it expires: marked
+        EXPIRED_UNVERIFIED and logged, holdings left to the balance sync. A
+        failed read never counts as "no order"; only the clock ends it.
+        Shared by the PAPER reconcile and the exit watch's follow-up, so one
+        fill is booked once. Returns the outcome, "expired", or "moved" when
+        the stored state no longer waits for this order."""
+        with self._global_lock("state_io"):
+            current = self._load_state_map() or {}
+            state = current.get(key)
+            if not isinstance(state, dict) or not self._same_order_no(state.get(prefix + "_order_no"), order_no):
+                return "moved"
+            before = copy.deepcopy(state)
+            outcome = self._apply_us_pending_evidence(state, state.get("symbol", ""), side, order_no, matched,
+                                                      balance=balance) if matched else "open"
+            if outcome in ("open", "confirming") and self._us_pending_session_over(state.get(prefix + "_placed_at", "")):
+                # 10-22: a SPCX sell from 23:06 stayed "pending" with no
+                # position left, and every minute re-queried 3 exchanges
+                # (168 calls/h, 33 timeouts). US orders are day orders: past
+                # 20:30 ET (or 18 h) its session is over: settle it.
+                self._expire_us_pending(state, prefix, order_no)
+                outcome = "expired"
+            if state != before:
+                current[key] = state
+                self._save_state_map(current)
+            return outcome
+
+    # -- follow-up of US orders the exit watch loop does not settle ------------
+    _US_FOLLOWUP_MAX_READS = 2    # broker history reads per exit-watch pass (5 s cap each)
+    _US_FOLLOWUP_READ_SEC = 60    # per order, while its session runs
+    _US_FOLLOWUP_LAST_READ = {}
+    _US_FOLLOWUP_LOCK = threading.Lock()
+
+    def _sync_unwatched_us_pending(self):
+        """Follow up the US pending orders the exit watch loop does not settle.
+
+        The loop visits held positions only, and in LIVE outside the regular
+        session execute_live stops before its sync. A pending buy, a sell whose
+        position the balance sync already zeroed, or an order carried over a
+        session change would wait for good in LIVE, where no reconciliation
+        thread runs (reconcile_order_history is the PAPER worker's), and every
+        later order of the symbol would wait behind it (12-05 review).
+
+        Reads only: no order, cancel or retry goes out from here. Each order
+        gets its broker row through _us_pending_followup (the PAPER reconcile
+        uses the same, so a fill is booked once) or, past its session, the
+        expiry. A held position's open sell is left to the loop's own sync
+        until its session is over. At most _US_FOLLOWUP_MAX_READS reads per
+        pass, each order at most every _US_FOLLOWUP_READ_SEC until it is due
+        to expire; orders due to expire first, then those read least recently."""
+        summary = {"read": 0, "failed": 0, "settled": 0, "expired": 0, "deferred": 0}
+        try:
+            state_map = self._load_state_map() or {}
+        except Exception:
+            return summary
+        now = self._now().replace(tzinfo=None)
+        try:
+            scope = self._state_path()
+        except Exception:
+            scope = ""
+        cls = type(self)
+        due = []
+        with cls._US_FOLLOWUP_LOCK:
+            book = cls._US_FOLLOWUP_LAST_READ
+            for stale in [k for k, stamp in book.items() if abs((now - stamp).total_seconds()) > 86400]:
+                book.pop(stale, None)
+            for key, snapshot in state_map.items():
+                snapshot = snapshot or {}
+                if not self._is_us_market(snapshot.get("market", "KS")):
+                    continue
+                held = self._safe_int(snapshot.get("position_qty", 0), 0) > 0
+                for side, prefix in (("BUY", "pending_buy"), ("SELL", "pending_sell")):
+                    order_no = str(snapshot.get(prefix + "_order_no", "") or "")
+                    if not order_no:
+                        continue
+                    over = self._us_pending_session_over(snapshot.get(prefix + "_placed_at", ""))
+                    if side == "SELL" and held and not over:
+                        continue  # the loop's execute_live sync reads it every pass
+                    read_key = (scope, key, side, self._normalized_order_no(order_no))
+                    last = book.get(read_key)
+                    if not over and last is not None and 0 <= (now - last).total_seconds() < cls._US_FOLLOWUP_READ_SEC:
+                        continue
+                    due.append((0 if over else 1, last or datetime.datetime.min, key, snapshot, side, prefix,
+                                order_no, read_key))
+            due.sort(key=lambda item: (item[0], item[1]))
+            summary["deferred"] = max(0, len(due) - cls._US_FOLLOWUP_MAX_READS)
+            due = due[:cls._US_FOLLOWUP_MAX_READS]
+            for item in due:
+                book[item[-1]] = now
+        for _over, _last, key, snapshot, side, prefix, order_no, _read_key in due:
+            symbol = str(snapshot.get("symbol", "") or str(key).rsplit(".", 1)[0])
+            try:
+                matched = self._query_us_pending_order(snapshot, symbol, side)
+                summary["read"] += 1
+            except Exception:
+                matched = None  # no evidence either way: only the clock may end the order
+                summary["failed"] += 1
+            balance = self._us_cancel_balance_probe(snapshot, symbol, side, order_no, matched) if matched else None
+            try:
+                outcome = self._us_pending_followup(key, prefix, side, order_no, matched, balance)
+            except Exception as exc:
+                self._log_us_exit_gate("warning", symbol, f"{symbol} 미장 미체결 {order_no} 확인 실패: {exc}")
+                continue
+            if outcome == "expired":
+                summary["expired"] += 1
+            elif outcome in ("filled", "cancelled"):
+                summary["settled"] += 1
+        return summary
 
     def _query_us_pending_order(self, state, symbol, side):
         """The broker row of this pending US order, or None. Raises on a failed query."""
@@ -2687,7 +2913,11 @@ class DomesticDaytradeEngine:
         start = (date - dt.timedelta(days=1)).strftime("%Y%m%d")
         end = self._now().strftime("%Y%m%d")
         broker = self._broker()
-        with broker.request_options(timeout=5, retries=0):
+        # The second look at a cancelled exit (_us_cancel_release_gate) must be
+        # a new broker answer: PAPER serves GETs from a read cache (20 s in the
+        # US session), longer than the 15 s between the two looks (12-05 re-review).
+        second_look = side == "SELL" and bool(state.get("pending_sell_cancel_seen_at"))
+        with broker.request_options(timeout=5, retries=0, fresh=True if second_look else None):
             fills = broker.get_overseas_order_history(start_date=start, end_date=end,
                 symbol=symbol, exchanges=[self._us_exchange(symbol)], strict=True)
         rows = [row for row in fills if self._same_order_no(row.get("order_no"), order_no)
@@ -2697,21 +2927,36 @@ class DomesticDaytradeEngine:
         # row is this order, an older one may be a previous day's.
         return rows[-1] if rows else None
 
-    def _apply_us_pending_evidence(self, state, symbol, side, order_no, matched):
-        """Apply one broker row to the pending US order: 'open' | 'filled' | 'cancelled'."""
+    def _apply_us_pending_evidence(self, state, symbol, side, order_no, matched, balance=None):
+        """Apply one broker row to the pending US order:
+        'open' | 'confirming' | 'filled' | 'cancelled'.
+
+        'confirming': the end row of an exit the exit watch asked to cancel,
+        held until _us_cancel_release_gate passes. The order stays pending
+        (callers treat it as open), so nothing else is sent for the symbol."""
         previous = next((row for row in state.get("orders", [])
                          if self._same_order_no(row.get("order_no"), order_no)), {})
         if self._safe_int(matched.get("filled_qty", 0), 0) < self._safe_int(previous.get("filled_qty", 0), 0):
             return "open"  # Never regress a cumulative fill on a stale query.
+        status = str(matched.get("status", "OPEN")).upper()
+        if side == "SELL":
+            remaining = self._us_cancel_remaining(state, side, order_no, matched)
+            if remaining and not self._us_cancel_release_gate(state, symbol, order_no, matched, remaining, balance):
+                return "confirming"
+            if status not in ("FILLED", "CANCELLED"):
+                # Listed open again: an earlier end row proved nothing.
+                state.pop("pending_sell_cancel_seen_at", None)
+                state.pop("pending_sell_cancel_seen_filled", None)
         self._mark_state_order_fill(state, order_no, matched)
         previous["verification"] = "kis"
-        status = str(matched.get("status", "OPEN")).upper()
         if status not in ("FILLED", "CANCELLED"):
             return "open"
         filled_qty = self._safe_int(matched.get("filled_qty", 0), 0)
         settle = self._settle_us_pending_sell if side == "SELL" else self._settle_us_pending_buy
         if filled_qty > 0 and not settle(state, symbol, order_no, matched):
             return "open"  # a fill without a price books nothing: keep waiting
+        if side == "SELL" and self._same_order_no(state.get("pending_sell_cancel_requested_order"), order_no):
+            self._log_us_exit_cancel_outcome(state, symbol, order_no, status, filled_qty)
         if side == "SELL":
             self._clear_pending_sell(state)
         else:
@@ -3090,6 +3335,440 @@ class DomesticDaytradeEngine:
             # sync still shows the order open.
             state["pending_sell_cancel_error"] = str(exc)[:160] or type(exc).__name__
 
+    # -- US exit cancel/replace -------------------------------------------
+    # 12-04 PAPER SMX (159 shares, avg $4.63, times KST). A US "market" exit is
+    # a limit at the decision price -1% (_us_marketable_price). The 05:41
+    # SELL_FULL went out at $4.71 while SMX traded $4.47-4.52 and never
+    # filled; the 23:36 SELL_STOP_LOSS went out at $3.98 and SMX fell to $3.58
+    # within the minute. Both orders were only queried, never cancelled, so
+    # the position stayed open and every later exit waited behind them until
+    # the day order expired. Now an automatic exit whose limit stays above a
+    # fresh quote is cancelled. Only the broker's CANCELLED/FILLED row releases
+    # it (_apply_us_pending_evidence); the next exit watch then sells what the
+    # balance still holds, priced from the current quote.
+    _US_EXIT_REPLACE_MIN_AGE_SEC = 60    # the order (and KIS's late fill notice) gets a minute
+    _US_EXIT_REPLACE_BELOW_SEC = 30      # every fresh quote below the limit for this long
+    _US_EXIT_CANCEL_RETRY_SEC = 30       # after a failed cancel request
+    _US_EXIT_CANCEL_RECHECK_SEC = 90     # after an accepted one the broker still lists open
+    _US_EXIT_CANCEL_MAX_ATTEMPTS = 3     # cancel requests per order
+    _US_EXIT_REPLACE_MAX_PER_DAY = 4     # cancelled exits per symbol per US session
+    _US_EXIT_REPLACE_BASIS_TTL_SEC = 900
+    _US_EXIT_REPLACE_MARKER_KEYS = ("us_exit_replace_order", "us_exit_replace_quote", "us_exit_replace_at")
+
+    def _us_exit_replace_enabled(self):
+        # On by default in LIVE and PAPER (12-05: the same protection is
+        # wanted for LIVE US). LIVE runs it only once its US lane is on.
+        value = str(self._config("daytrade_us_exit_replace_enabled", "true") or "true").strip().lower()
+        return value not in ("0", "false", "no", "off")
+
+    def _us_regular_session_now(self):
+        """The real ET regular session, PAPER_CONTINUOUS ignored: a US day order
+        fills only then, so a quote outside it proves nothing about the order."""
+        et = self._us_et_now()
+        if et.weekday() >= 5 or self._us_holiday_label(et):
+            return False
+        minute = et.hour * 60 + et.minute
+        return 9 * 60 + 30 <= minute < self._us_close_minutes(et.date())
+
+    def _seconds_since(self, stamp):
+        """Seconds from a stored KST "%Y-%m-%d %H:%M:%S" stamp to now, None if unreadable."""
+        try:
+            then = datetime.datetime.strptime(str(stamp or "")[:19], "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            return None
+        return (self._now().replace(tzinfo=None) - then).total_seconds()
+
+    def _us_stamp_in_current_session(self, stamp):
+        """Whether a stored KST stamp lies in today's US regular session so far
+        (ET date of now, 09:30 ET on, not in the future)."""
+        try:
+            then = datetime.datetime.strptime(str(stamp or "")[:19], "%Y-%m-%d %H:%M:%S")
+            then_et, now_et = self._us_et_from_kst(then), self._us_et_now()
+            if then_et.date() != now_et.date() or then_et > now_et:
+                return False
+            return then_et.hour * 60 + then_et.minute >= 9 * 60 + 30
+        except Exception:
+            return False
+
+    @staticmethod
+    def _us_exit_replace_eligible(state):
+        """An automatic US exit sell awaiting its fill: not manual, MOC or forced."""
+        state = state or {}
+        if not state.get("pending_sell_order_no") or state.get("pending_buy_order_no") or state.get("pending_sell_forced"):
+            return False
+        kind = str(state.get("pending_sell_type", "") or "").upper()
+        return kind.startswith("SELL_") and kind != "SELL_MOC" and not kind.startswith("SELL_MANUAL")
+
+    def _us_exit_pending_limit(self, state):
+        limit = self._safe_float(state.get("pending_sell_limit_price", 0), 0)
+        if limit > 0:
+            return limit
+        # Orders placed before the limit was stored: the price they were sent at.
+        return self._us_marketable_price(state.get("pending_sell_price", 0), "SELL")
+
+    def _us_fresh_quote(self, symbol):
+        """KIS last price, or 0.0; never the balance's evaluation price. PAPER
+        answers GETs from a read cache (20 s during the US session), so there
+        the quote may be up to 20 s old; the 30 s below-limit window and the
+        broker's own limit check (order_price vs quote) absorb that."""
+        broker = self._broker()
+        try:
+            with broker.request_options(timeout=5, retries=0):
+                quote = broker.get_current_price(symbol, exchange=self._us_exchange(symbol)) or {}
+        except Exception:
+            return 0.0
+        return max(0.0, self._safe_float(quote.get("price", 0), 0))
+
+    def _us_exit_replace_save(self, key, order_no, mutate):
+        """Apply mutate(state) to the stored state while it still waits for
+        order_no. Queries and cancels run outside the state lock; merging a
+        stale copy back would undo what a concurrent sync settled."""
+        with self._global_lock("state_io"):
+            current = self._load_state_map() or {}
+            live = current.get(key)
+            if not isinstance(live, dict) or not self._same_order_no(live.get("pending_sell_order_no"), order_no):
+                return False
+            mutate(live)
+            current[key] = live
+            self._save_state_map(current)
+            return True
+
+    def _us_exit_replace_check(self, symbol):
+        """Cancel an automatic US exit whose limit stays above the market.
+
+        Runs from the US exit watch only (so OFF stays a no-op). It never
+        sells and never releases the order: the broker's CANCELLED or FILLED
+        row does, through the same evidence path as every pending US order.
+        Returns what it did, for the watch result."""
+        symbol = str(symbol or "").strip().upper()
+        if not symbol or not self._us_exit_replace_enabled():
+            return "off"
+        try:
+            if self._is_infinite_buy_symbol(symbol, "US"):
+                return "excluded"
+        except Exception:
+            return "excluded"
+        lock = self._global_lock(f"order:US:{symbol}")
+        if not lock.acquire(blocking=False):
+            return "busy"
+        try:
+            return self._us_exit_replace_locked(symbol)
+        finally:
+            lock.release()
+
+    def _us_exit_replace_locked(self, symbol):
+        key = self._state_key(symbol, "US")
+        state = dict((self._load_state_map() or {}).get(key) or {})
+        if not self._us_exit_replace_eligible(state):
+            return "none"
+        order_no = str(state.get("pending_sell_order_no", "") or "")
+        if not self._us_regular_session_now():
+            return "market_closed"
+        if self._us_pending_session_over(state.get("pending_sell_placed_at", "")):
+            # A day order past its session (a carried one): nothing is left at
+            # the broker to cancel. The follow-up of this pass expires it.
+            return "session_over"
+        age = self._seconds_since(state.get("pending_sell_placed_at"))
+        if age is None or age < self._US_EXIT_REPLACE_MIN_AGE_SEC:
+            return "young"
+        day = self._us_session_date(self._now().replace(tzinfo=None))
+        if self._same_order_no(state.get("pending_sell_cancel_requested_order"), order_no):
+            if state.get("pending_sell_cancel_seen_at"):
+                return "cancel_confirming"  # the broker showed it ended; the sync's second look decides
+            since = self._seconds_since(state.get("pending_sell_cancel_requested_at"))
+            wait = self._US_EXIT_CANCEL_RETRY_SEC if state.get("pending_sell_cancel_error") else self._US_EXIT_CANCEL_RECHECK_SEC
+            if since is not None and since < wait:
+                return "cancel_wait"
+            attempts = self._safe_int(state.get("pending_sell_cancel_attempts", 0), 0)
+            if attempts >= self._US_EXIT_CANCEL_MAX_ATTEMPTS:
+                self._append_runtime_log(
+                    "warning", f"{symbol} 청산 주문 {order_no}: 취소 요청 {attempts}회에도 브로커 취소 확인이 없어 더 요청하지 않습니다. "
+                               "체결·취소 확인 또는 세션 만료(주문 후 첫 20:30 ET 또는 18시간)까지 대기합니다.",
+                    symbol=symbol, market="US", dedup_sec=1800)
+                self._us_exit_hold_save(key, state, symbol, order_no,
+                                        f"취소 요청 {attempts}회에도 브로커 취소 확인 없음 · 체결·취소 확인 또는 만료까지 손절 보류")
+                return "cancel_capped"
+        else:
+            used = self._safe_int(state.get("us_exit_replace_count", 0), 0) if state.get("us_exit_replace_day") == day else 0
+            if used >= self._US_EXIT_REPLACE_MAX_PER_DAY:
+                self._append_runtime_log(
+                    "warning", f"{symbol} 오늘 청산 주문 취소·재주문 {used}회 한도에 도달해 주문 {order_no}는 취소하지 않고 체결·만료를 기다립니다.",
+                    symbol=symbol, market="US", dedup_sec=1800)
+                self._us_exit_hold_save(key, state, symbol, order_no,
+                                        f"오늘 취소·재주문 {used}회 한도 도달 · 시세보다 높은 청산 주문을 취소하지 않고 체결·만료까지 대기")
+                return "replace_capped"
+        quote = self._us_fresh_quote(symbol)
+        limit = self._us_exit_pending_limit(state)
+        if quote <= 0 or limit <= 0:
+            return "no_quote"  # an unknown price neither starts nor resets the clock
+        if quote >= limit:
+            if state.get("pending_sell_below_limit_since"):
+                self._us_exit_replace_save(key, order_no, lambda live: live.pop("pending_sell_below_limit_since", None))
+            return "marketable"
+        # The clock counts only within this regular session: a start left from
+        # an earlier session (a carried order) proves nothing now (12-05 review).
+        below_since = state.get("pending_sell_below_limit_since")
+        below_for = self._seconds_since(below_since) if self._us_stamp_in_current_session(below_since) else None
+        if below_for is None:
+            stamp = self._timestamp()
+            self._us_exit_replace_save(key, order_no, lambda live: live.update(pending_sell_below_limit_since=stamp))
+            return "below_limit"
+        if below_for < self._US_EXIT_REPLACE_BELOW_SEC:
+            return "below_limit"
+        # Cancel only what the broker itself still lists as open. A failed
+        # query or a missing row is no evidence either way: keep waiting.
+        try:
+            matched = self._query_us_pending_order(state, symbol, "SELL")
+        except Exception:
+            return "query_failed"
+        # The signal sync of this same pass takes this row (no second read).
+        self._us_row_handoff_put(symbol, "SELL", order_no, matched)
+        if not matched:
+            return "not_listed"
+        balance = self._us_cancel_balance_probe(state, symbol, "SELL", order_no, matched)
+        decision = {}
+
+        def apply(live):
+            outcome = self._apply_us_pending_evidence(live, symbol, "SELL", order_no, matched, balance=balance)
+            decision["outcome"] = outcome
+            if outcome != "open":
+                return  # filled or cancelled: settled and released, nothing to cancel
+            broker_limit = self._safe_float(matched.get("order_price", 0), 0)
+            if broker_limit > 0 and quote >= broker_limit:
+                live.pop("pending_sell_below_limit_since", None)
+                decision["outcome"] = "marketable"
+                return
+            order_qty = (self._safe_int(matched.get("order_qty", matched.get("ord_qty", 0)), 0)
+                         or self._safe_int(live.get("pending_sell_qty", 0), 0))
+            remaining = max(0, order_qty - self._safe_int(matched.get("filled_qty", 0), 0))
+            if remaining <= 0:
+                return
+            first = not self._same_order_no(live.get("pending_sell_cancel_requested_order"), order_no)
+            attempts = 1 if first else self._safe_int(live.get("pending_sell_cancel_attempts", 0), 0) + 1
+            live["pending_sell_cancel_requested_order"] = order_no
+            live["pending_sell_cancel_requested_at"] = self._timestamp()
+            live["pending_sell_cancel_attempts"] = attempts
+            live["pending_sell_cancel_error"] = ""
+            if first:
+                used = self._safe_int(live.get("us_exit_replace_count", 0), 0) if live.get("us_exit_replace_day") == day else 0
+                live["us_exit_replace_day"] = day
+                live["us_exit_replace_count"] = used + 1
+                # Read by the replacement sell (_us_exit_replace_basis).
+                live["us_exit_replace_order"] = order_no
+                live["us_exit_replace_quote"] = round(quote, 4)
+                live["us_exit_replace_at"] = self._timestamp()
+            decision.update(outcome="cancel", remaining=remaining, attempts=attempts)
+
+        if not self._us_exit_replace_save(key, order_no, apply):
+            return "changed"
+        if decision.get("outcome") == "confirming":
+            return "cancel_confirming"
+        if decision.get("outcome") != "cancel":
+            return decision.get("outcome", "open")
+        # cancel_overseas_order never retries an ambiguous answer itself, and
+        # neither does this check: a repeat request (at most
+        # _US_EXIT_CANCEL_MAX_ATTEMPTS, 30-90 s apart) goes out only after a
+        # new history read above still lists the order open at the broker.
+        error = ""
+        broker = self._broker()
+        try:
+            with broker.request_options(timeout=8, retries=0):
+                broker.cancel_overseas_order(order_no, symbol, decision["remaining"], exchange=self._us_exchange(symbol))
+        except Exception as exc:
+            # A timeout can hide an accepted cancel: the order stays pending
+            # and only a later broker row releases it.
+            error = str(exc)[:160] or type(exc).__name__
+
+        def record(live):
+            if self._same_order_no(live.get("pending_sell_cancel_requested_order"), order_no):
+                live["pending_sell_cancel_error"] = error
+
+        self._us_exit_replace_save(key, order_no, record)
+        kind = str(state.get("pending_sell_type", "") or "SELL")
+        head = (f"{symbol} {kind} 주문 {order_no}: 시세 ${quote:g}가 {int(below_for)}초째 지정가 ${limit:g}보다 낮아 "
+                f"남은 {decision['remaining']}주 취소를 요청했습니다 ({decision['attempts']}/{self._US_EXIT_CANCEL_MAX_ATTEMPTS})")
+        if error:
+            self._append_runtime_log("warning", f"{head} — 취소 요청 실패: {error}. 주문은 그대로 대기하고 다시 확인합니다.",
+                                     symbol=symbol, market="US", dedup_sec=60)
+            return "cancel_failed"
+        self._append_runtime_log("warning", f"{head}. 브로커가 취소를 확인한 뒤에만 남은 수량을 현재가로 다시 냅니다.",
+                                 symbol=symbol, market="US", dedup_sec=60)
+        return "cancel_requested"
+
+    def _log_us_exit_cancel_outcome(self, state, symbol, order_no, status, filled_qty):
+        """The broker settled an exit we asked to cancel (called before release)."""
+        left = self._safe_int(state.get("position_qty", 0), 0)
+        if left <= 0:
+            for key in self._US_EXIT_REPLACE_MARKER_KEYS:
+                state.pop(key, None)
+        tail = (f" — 남은 {left}주는 다음 청산 감시에서 현재가로 다시 냅니다" if left > 0
+                else " — 남은 수량이 없어 다시 내지 않습니다")
+        try:
+            self._append_runtime_log("info", f"{symbol} 청산 주문 {order_no} 브로커 확인: {status} · 체결 {filled_qty}주{tail}",
+                                     symbol=symbol, market="US", dedup_sec=60)
+        except Exception:
+            pass
+
+    _US_CANCEL_CONFIRM_SEC = 15   # second look at a cancelled exit before its rest goes out again
+
+    def _us_cancel_remaining(self, state, side, order_no, matched):
+        """Shares to send again when `matched` is the end row (CANCELLED, or
+        FILLED short of the order) of an exit the exit watch asked to cancel;
+        else 0."""
+        state = state or {}
+        if side != "SELL" or not matched or \
+                not self._same_order_no(state.get("pending_sell_cancel_requested_order"), order_no):
+            return 0
+        if str(matched.get("status", "")).upper() not in ("FILLED", "CANCELLED"):
+            return 0
+        order_qty = (self._safe_int(matched.get("order_qty", matched.get("ord_qty", 0)), 0)
+                     or self._safe_int(state.get("pending_sell_qty", 0), 0))
+        return max(0, order_qty - self._safe_int(matched.get("filled_qty", 0), 0))
+
+    def _us_cancel_second_look_due(self, state, matched):
+        seen_at = (state or {}).get("pending_sell_cancel_seen_at")
+        if not seen_at or self._safe_int(state.get("pending_sell_cancel_seen_filled", -1), -1) != \
+                self._safe_int(matched.get("filled_qty", 0), 0):
+            return False
+        since = self._seconds_since(seen_at)
+        return since is not None and since >= self._US_CANCEL_CONFIRM_SEC
+
+    def _us_cancel_balance_probe(self, state, symbol, side, order_no, matched):
+        """{"qty": shares held now} read outside the state lock when `matched`
+        is the second look at a cancelled exit ("qty" None: the read failed);
+        None when no read is due."""
+        if not self._us_cancel_remaining(state, side, order_no, matched) or \
+                not self._us_cancel_second_look_due(state, matched):
+            return None
+        return {"qty": self._us_fresh_held_qty(symbol)}
+
+    def _us_fresh_held_qty(self, symbol):
+        """Shares of `symbol` in a broker balance read now, past the PAPER read
+        cache (request_options fresh=True), or None if the read fails."""
+        broker = self._broker()
+        try:
+            with broker.request_options(timeout=5, retries=0, fresh=True):
+                balance = broker.get_balance(exchange=self._us_exchange(symbol))
+        except Exception:
+            return None
+        rows = balance.get("holdings") if isinstance(balance, dict) else None
+        if not isinstance(rows, list):
+            return None
+        wanted = str(symbol or "").strip().upper()
+        for row in rows:
+            if str((row or {}).get("symbol", "")).strip().upper() == wanted:
+                return max(0, self._safe_int(row.get("qty", 0), 0))
+        return 0
+
+    def _us_cancel_release_gate(self, state, symbol, order_no, matched, remaining, balance):
+        """True once a cancelled exit may be released and its rest sent again.
+
+        12-05 review: one CANCELLED row is not enough. The row must read the
+        same at least 15 s later (no fill, or the same cumulative fill), and a
+        balance read then must still hold the shares to send again. Until
+        then the order stays pending, so nothing else goes out for the symbol;
+        an order never confirmed ends by its expiry."""
+        filled = self._safe_int(matched.get("filled_qty", 0), 0)
+        seen_at = state.get("pending_sell_cancel_seen_at")
+        seen_filled = self._safe_int(state.get("pending_sell_cancel_seen_filled", -1), -1)
+        if not seen_at or seen_filled != filled or self._seconds_since(seen_at) is None:
+            state["pending_sell_cancel_seen_at"] = self._timestamp()
+            state["pending_sell_cancel_seen_filled"] = filled
+            changed = f" (체결 {seen_filled}주 → {filled}주로 바뀜)" if seen_at else ""
+            self._log_us_exit_gate(
+                "info", symbol,
+                f"{symbol} 청산 주문 {order_no}: 브로커 {str(matched.get('status', '')).upper()} · 체결 {filled}주{changed}. "
+                f"{self._US_CANCEL_CONFIRM_SEC}초 뒤 다시 조회해 같은 결과와 잔고를 확인한 뒤 남은 {remaining}주를 다시 냅니다.")
+            return False
+        if self._seconds_since(seen_at) < self._US_CANCEL_CONFIRM_SEC or balance is None:
+            return False  # not due yet, or this caller did not read the balance
+        held = balance.get("qty")
+        if held is None:
+            self._log_us_exit_gate("warning", symbol,
+                                   f"{symbol} 청산 주문 {order_no}: 취소를 두 번 확인했지만 잔고 조회에 실패해 재주문을 보류합니다. "
+                                   "다음 확인에서 다시 봅니다.")
+            self._us_exit_hold(state, symbol, order_no, f"취소 재확인 뒤 잔고 조회 실패 · 남은 {remaining}주 재주문 보류")
+            return False
+        if held < remaining:
+            self._log_us_exit_gate("warning", symbol,
+                                   f"{symbol} 청산 주문 {order_no}: 취소를 두 번 확인했지만 브로커 잔고 {held}주가 "
+                                   f"남은 {remaining}주보다 적어 재주문하지 않고 대기합니다.")
+            self._us_exit_hold(state, symbol, order_no,
+                               f"취소 재확인 뒤 브로커 잔고 {held}주가 남은 {remaining}주보다 적음 · 재주문 보류")
+            return False
+        return True
+
+    # 12-05 re-review: while one of these holds lasts the session's stop-loss
+    # cannot go out, and a runtime-log warning alone went unseen.
+    _US_EXIT_HOLD_KEYS = ("pending_sell_exit_hold_order", "pending_sell_exit_hold_reason",
+                          "pending_sell_exit_hold_at", "pending_sell_exit_hold_alerted")
+
+    def _us_exit_hold(self, state, symbol, order_no, reason):
+        """Record why this exit is held (the HOLD reason shows it) and alert
+        the owner once per order. Cleared with the order (_clear_pending_sell)."""
+        if not (state.get("pending_sell_exit_hold_reason") == reason
+                and self._same_order_no(state.get("pending_sell_exit_hold_order"), order_no)):
+            state["pending_sell_exit_hold_order"] = order_no
+            state["pending_sell_exit_hold_reason"] = reason
+            state["pending_sell_exit_hold_at"] = self._timestamp()
+        if not self._same_order_no(state.get("pending_sell_exit_hold_alerted"), order_no):
+            state["pending_sell_exit_hold_alerted"] = order_no  # one attempt per order, sent or not
+            self._notify_owner(f"{symbol} 청산 보류 · 주문 {order_no}: {reason}. 증권사 주문 내역을 확인해 주세요.")
+
+    def _us_exit_hold_save(self, key, state, symbol, order_no, reason):
+        """_us_exit_hold on the stored state; skipped when it would change
+        nothing (the check sees the same hold every pass)."""
+        if state.get("pending_sell_exit_hold_reason") == reason \
+                and self._same_order_no(state.get("pending_sell_exit_hold_order"), order_no) \
+                and self._same_order_no(state.get("pending_sell_exit_hold_alerted"), order_no):
+            return
+        self._us_exit_replace_save(key, order_no, lambda live: self._us_exit_hold(live, symbol, order_no, reason))
+
+    def _notify_owner(self, text):
+        """Best effort, never raises: the Discord webhook the owner already set
+        for coin and trade-verification alerts (struct.coin_alert_settings),
+        through the shared notifier queue. Nothing without a webhook or a
+        session owner. No new integration."""
+        try:
+            struct = self.struct
+            owner = str(struct._current_user_id() or "").strip()
+            if not owner:
+                return False
+            webhook = str((struct.coin_alert_settings(owner) or {}).get("webhook", "") or "")
+            if not webhook:
+                return False
+            prefix = "[stock8 미장 단타·모의]" if _PAPER_MODE else "[stock8 미장 단타]"
+            return bool(struct.model("notifier").shared().discord(webhook, f"{prefix} {text}"))
+        except Exception:
+            return False
+
+    def _log_us_exit_gate(self, level, symbol, message):
+        try:
+            self._append_runtime_log(level, message, symbol=symbol, market="US", dedup_sec=60)
+        except Exception:
+            pass
+
+    def _us_exit_replace_basis(self, state, symbol, current_price):
+        """(price basis, replaced order no) for an automatic US sell.
+
+        After an exit was cancelled above the market, its replacement is priced
+        from the lower of the signal price and a fresh quote. The exit watch's
+        signal price is the balance's evaluation price, which on 12-04 stood
+        above the market (the 05:41 order); re-sending at it would only rest
+        above the market again. A lower sell limit still fills at the bid."""
+        price = self._safe_float(current_price, 0)
+        replaced = str((state or {}).get("us_exit_replace_order", "") or "")
+        if not replaced:
+            return price, ""
+        age = self._seconds_since(state.get("us_exit_replace_at"))
+        if age is None or age > self._US_EXIT_REPLACE_BASIS_TTL_SEC:
+            for key in self._US_EXIT_REPLACE_MARKER_KEYS:
+                state.pop(key, None)
+            return price, ""
+        quote = self._us_fresh_quote(symbol) or self._safe_float(state.get("us_exit_replace_quote", 0), 0)
+        candidates = [value for value in (price, quote) if value > 0]
+        return (min(candidates) if candidates else price), replaced
+
     # -- US close guard (MOC) ---------------------------------------------
     # 10-17: PAPER bought four inverse ETFs on Friday afternoon and the PC
     # slept, so the 15:40 ET flatten never ran. They were +$726 at Friday's
@@ -3148,7 +3827,7 @@ class DomesticDaytradeEngine:
                      pending_sell_position_before=moc_qty + later_bought,
                      pending_sell_entry_avg=self._safe_float(state.get("moc_entry_avg", 0), 0)
                      or self._safe_float(state.get("avg_price", 0), 0))
-        status = self._sync_us_pending_order(probe, symbol, "SELL")
+        status = self._sync_us_pending_order(probe, symbol, "SELL", persist=False)
         if status in ("filled", "cancelled"):
             for key in self._MOC_SYNC_KEYS:
                 if key in probe:
@@ -3268,6 +3947,26 @@ class DomesticDaytradeEngine:
             "broker_unmanaged_qty": 0,
         }
 
+    def _session_carry_pending(self, state, market):
+        """Pending-order fields a US session change keeps (LIVE and PAPER).
+
+        12-04 PAPER SMX: the new US session (23:30 KST) reset the state to
+        _default_state, which blanked pending_sell_* without any broker answer.
+        Order 0000040374 (05:41 SELL_FULL) vanished from tracking, its order
+        row stayed PENDING for good (reconciliation finds US orders only
+        through these fields) and a second sell could go out meanwhile.
+
+        A carried order ends only on a broker row or its expiry (20:30 ET after
+        placement, or 18 h; EXPIRED_UNVERIFIED, logged): followed by the exit
+        watch (_sync_unwatched_us_pending, LIVE and PAPER) and, in PAPER, by
+        reconcile_order_history too. Domestic sessions keep their reset: a KS
+        pending order has no expiry of that kind, so carrying one whose row the
+        broker never lists would hold the stop-loss for good."""
+        if not self._is_us_market(market):
+            return {}
+        return {key: value for key, value in (state or {}).items()
+                if str(key).startswith(("pending_sell_", "pending_buy_"))}
+
     def _state_for(self, symbol, market="KS", seed=1000000, name="", strategy_id="vrev"):
         state_map = self._load_state_map()
         key = self._state_key(symbol, market)
@@ -3320,6 +4019,9 @@ class DomesticDaytradeEngine:
             holdings.append(row)
 
         state_map = self._load_state_map()
+        # What this sync changes is stored onto a fresh read under the state
+        # lock (_save_broker_sync); top-level fields only, so a shallow copy.
+        before_map = {key: dict(value) for key, value in state_map.items() if isinstance(value, dict)}
         changed = False
         default_strategy = self.strategy.defaults().get("strategy", "vrev")
         reserved_symbols = self._infinite_buy_symbols() if "US" in fetched_markets else set()
@@ -3454,7 +4156,41 @@ class DomesticDaytradeEngine:
                 changed = True
 
         if changed:
-            self._save_state_map(state_map)
+            self._save_broker_sync(before_map, state_map)
+
+    def _save_broker_sync(self, before_map, after_map):
+        """Store what the balance sync changed onto the state read again under
+        the state lock, field by field (12-05 re-review). The sync computes on
+        a map read without the lock; saving that map whole could undo a
+        pending order, cancel bookkeeping or a fill stored meanwhile. A symbol
+        another writer created or removed meanwhile is left to that writer;
+        the next sync, seconds later, reads it again."""
+        absent = self._US_ABSENT
+        with self._global_lock("state_io"):
+            current = self._load_state_map() or {}
+            dirty = False
+            for key, after in after_map.items():
+                if not isinstance(after, dict):
+                    continue
+                before = before_map.get(key)
+                if before is None:
+                    if key not in current:
+                        current[key] = after  # adopted by this sync
+                        dirty = True
+                    continue
+                live = current.get(key)
+                if before == after or not isinstance(live, dict):
+                    continue
+                for name in set(before) | set(after):
+                    if name not in after:
+                        if name in live:
+                            live.pop(name, None)
+                            dirty = True
+                    elif before.get(name, absent) != after[name] and live.get(name, absent) != after[name]:
+                        live[name] = after[name]
+                        dirty = True
+            if dirty:
+                self._save_state_map(current)
 
     def _store_state(self, state):
         with self._global_lock("state_io"):
@@ -3462,6 +4198,49 @@ class DomesticDaytradeEngine:
             key = self._state_key(state.get("symbol", ""), state.get("market", "KS"))
             state_map[key] = state
             self._save_state_map(state_map)
+
+    def _us_order_marks(self, state):
+        """The US order numbers a signal pass saw stored (_store_signal_state)."""
+        state = state or {}
+        return {name: self._normalized_order_no(state.get(name + "_order_no"))
+                for name in ("pending_buy", "pending_sell", "moc")}
+
+    def _store_signal_state(self, state, marks=None):
+        """Store a signal pass's state without undoing order work done meanwhile.
+
+        A signal pass (screen poll, entry cycle) reads the state, spends
+        seconds on quotes and bars, then stored the dict whole. Meanwhile the
+        exit watch, holding the symbol's order lock, may have released the
+        order this pass read and sent a replacement, or recorded cancel
+        attempts, and the whole-dict store erased them (12-05 review). `marks`
+        are the US order numbers this pass last saw stored. If the stored
+        state now holds others, another pass moved an order on: its write
+        stands and this pass's view is dropped (the next pass recomputes it).
+        For the same open order the stored per-order fields win, and the
+        exit watch's us_exit_replace_* bookkeeping is always the stored one.
+        Returns whether it stored."""
+        if marks is None or not self._is_us_market(state.get("market", "KS")):
+            self._store_state(state)
+            return True
+        key = self._state_key(state.get("symbol", ""), state.get("market", "US"))
+        with self._global_lock("state_io"):
+            state_map = self._load_state_map() or {}
+            live = state_map.get(key)
+            if isinstance(live, dict):
+                if self._us_order_marks(live) != marks:
+                    return False
+                for name, order_no in marks.items():
+                    prefix = name + "_"
+                    if order_no and self._normalized_order_no(state.get(prefix + "order_no")) == order_no:
+                        for field in [k for k in state if str(k).startswith(prefix)]:
+                            state.pop(field, None)
+                        state.update({k: copy.deepcopy(v) for k, v in live.items() if str(k).startswith(prefix)})
+                for field in [k for k in state if str(k).startswith("us_exit_replace_")]:
+                    state.pop(field, None)
+                state.update({k: copy.deepcopy(v) for k, v in live.items() if str(k).startswith("us_exit_replace_")})
+            state_map[key] = state
+            self._save_state_map(state_map)
+        return True
 
     def _profile_for(self, symbol, strategy_id="vrev", market="KS"):
         resolved_strategy = self.strategy._normalize_strategy(strategy_id)
@@ -5702,6 +6481,8 @@ class DomesticDaytradeEngine:
                 blocked = self._order_blocked_reason(started_at, action, market)
                 if blocked:
                     return self._blocked_order_result(blocked, status, action, symbol, market, strategy_id)
+                us_limit_price = 0.0
+                us_replaces = ""
                 if self._is_us_market(market):
                     if not self._us_moc_release(state, symbol):
                         self._store_state(state)
@@ -5709,8 +6490,18 @@ class DomesticDaytradeEngine:
                                 "order_value": 0, "message": f"{symbol} 장마감 보호(MOC) 주문 취소 확인 후 매도합니다."}
                     qty = min(qty, self._safe_int(state.get("position_qty", 0), 0))
                     exchange = self._us_exchange(symbol)
-                    order = self._submit_order(self._broker().sell_order, symbol, qty, price=self._us_marketable_price(current_price, "SELL"), order_type="MARKET", exchange=exchange, market="US", side="SELL")
+                    us_basis, us_replaces = (current_price, "") if force else \
+                        self._us_exit_replace_basis(state, symbol, current_price)
+                    us_limit_price = self._us_marketable_price(us_basis, "SELL")
+                    order = self._submit_order(self._broker().sell_order, symbol, qty, price=us_limit_price, order_type="MARKET", exchange=exchange, market="US", side="SELL")
                     fill = {"filled_price": 0, "filled_qty": 0, "status": "ACCEPTED_UNVERIFIED"}
+                    for marker in self._US_EXIT_REPLACE_MARKER_KEYS:
+                        state.pop(marker, None)
+                    if us_replaces:
+                        self._append_runtime_log(
+                            "info", f"{symbol} {action} 재주문: 취소 확인된 주문 {us_replaces} 대신 {qty}주 · 지정가 ${us_limit_price:g} "
+                                    f"(판단가 ${current_price:g}, 현재가 기준 ${us_basis:g})",
+                            symbol=symbol, strategy_id=strategy_id, market="US", dedup_sec=0)
                 else:
                     order = self._submit_order(self._broker().sell_domestic_order, symbol, qty, price=0, order_type="MARKET", market="KS", side="SELL")
                     fill = self._resolve_domestic_fill(symbol, "SELL", order, fallback_price=current_price, fallback_qty=qty)
@@ -5727,6 +6518,21 @@ class DomesticDaytradeEngine:
                     # The balance sync may zero avg_price before the fill is
                     # confirmed; book the realized P&L against this entry.
                     state["pending_sell_entry_avg"] = round(prev_avg, 4)
+                    if self._is_us_market(market):
+                        # Per-order fields of an earlier order never apply to this one.
+                        for stale in ("pending_sell_forced", "pending_sell_replaces", "pending_sell_below_limit_since",
+                                      "pending_sell_cancel_requested_order", "pending_sell_cancel_requested_at",
+                                      "pending_sell_cancel_attempts", "pending_sell_cancel_error",
+                                      "pending_sell_cancel_seen_at", "pending_sell_cancel_seen_filled",
+                                      *self._US_EXIT_HOLD_KEYS):
+                            state.pop(stale, None)
+                        # The limit actually sent, for the exit watch's
+                        # cancel/replace check (_us_exit_replace_check).
+                        state["pending_sell_limit_price"] = us_limit_price
+                        if force:
+                            state["pending_sell_forced"] = True
+                        if us_replaces:
+                            state["pending_sell_replaces"] = us_replaces
                     state["last_signal"] = f"{action}_PENDING"
                     state["updated_at"] = self._timestamp()
                     self._append_order(state, action, qty, current_price, order, strategy_id=strategy_id,
@@ -6363,7 +7169,51 @@ class DomesticDaytradeEngine:
             raise Exception(self._hard_lock_message())
         if self._feature_enabled() is False:
             raise Exception("단타 기능이 관리자 설정에서 비활성화되어 수동 단타 매도를 실행하지 않습니다.")
+        # The exit watch's lock: its sell and this one never race (12-05 re-review).
+        lock = self._global_lock(f"order:{market}:{str(symbol).upper()}")
+        if not lock.acquire(blocking=False):
+            raise Exception("같은 종목 주문 검증·체결 확인이 진행 중입니다. 잠시 뒤 다시 시도해 주세요.")
+        try:
+            return self._manual_sell_locked(symbol, market, seed, name, strategy_id, qty)
+        finally:
+            lock.release()
+
+    def _manual_sell_pending_reason(self, state, symbol):
+        """Why a manual sell must wait: an order of the symbol still awaits its
+        broker fill or cancel ("" when none). 12-05 re-review: PAPER SMX kept
+        stop-loss 0000035699 (159 shares) open, and "선택 종목 모의청산" would
+        have sent a second 159-share sell over it. Nothing is cancelled or
+        re-sent here; the user decides after checking the order. A pending
+        buy does not block it: the sell covers only shares already held, and
+        refusing it would leave no way out while a BUY2 rests in a fall."""
+        for prefix, label in (("pending_sell", "매도"),):
+            order_no = str(state.get(prefix + "_order_no", "") or "").strip()
+            if not order_no:
+                continue
+            kind = str(state.get(prefix + "_type", "") or state.get(prefix + "_action", "") or "").strip()
+            qty = self._safe_int(state.get(prefix + "_qty", 0), 0)
+            detail = " · ".join(part for part in (kind, f"{qty}주" if qty > 0 else "") if part)
+            return (f"{symbol} 기존 {label} 주문 {order_no}{f'({detail})' if detail else ''}의 체결·취소 확인 대기 중이라 "
+                    "수동 매도를 내지 않습니다. 증권사 주문 내역에서 체결·취소를 확인한 뒤 다시 시도해 주세요.")
+        return ""
+
+    def _manual_sell_locked(self, symbol, market, seed, name, strategy_id, qty):
         state = self._state_for(symbol, market=market, seed=seed, name=name, strategy_id=strategy_id)
+        if str(state.get("pending_sell_order_no", "") or "").strip():
+            # Look once before refusing: a sell the broker already filled or
+            # cancelled is settled here instead of blocking the manual sell
+            # (domestic pendings never expire). No current price is passed, so
+            # this never requests a cancel; a failed query keeps it pending.
+            try:
+                outcome = self._sync_pending_sell(state, symbol, market)
+            except Exception:
+                outcome = "open"
+            if outcome in ("filled", "cancelled"):
+                self._store_state(state)
+        blocked = self._manual_sell_pending_reason(state, symbol)
+        if blocked:
+            self._append_runtime_log("warning", blocked, symbol=symbol, market=str(market or "KS").upper(), dedup_sec=60)
+            raise Exception(blocked)
         position_qty = self._safe_int(state.get("position_qty", 0), 0)
         if position_qty <= 0:
             raise Exception("수동 매도할 보유 수량이 없습니다.")
@@ -8609,6 +9459,18 @@ class DomesticDaytradeEngine:
                 watched_count += 1
                 if self._us_moc_guard(state, symbol) not in ("off", "idle", "kept"):
                     self._store_state(state)
+                exit_replace = ""
+                if state.get("pending_sell_order_no"):
+                    # An exit resting above the market is cancelled here. The
+                    # check itself never sells: only after a broker row shows
+                    # it CANCELLED/FILLED (this check's query or the exit's own
+                    # sync below) can execute_live send the rest again.
+                    try:
+                        exit_replace = self._us_exit_replace_check(symbol)
+                    except Exception as exc:
+                        exit_replace = "error"
+                        self._append_runtime_log("warning", f"{symbol} 청산 주문 취소·재주문 점검 실패: {exc}",
+                                                 symbol=symbol, market="US", dedup_sec=600)
                 outcome = self.execute_live(
                     symbol,
                     market=market,
@@ -8632,15 +9494,23 @@ class DomesticDaytradeEngine:
                     "signal": outcome.get("status", {}).get("signal", {}).get("action", "HOLD"),
                     "current_price": self._safe_float(item.get("current_price", 0), 0),
                     "watch_active": True,
+                    "exit_replace": exit_replace,
                 })
 
+            # After the exits, never before them: the orders this loop does not
+            # settle (pending buys, sells of zeroed positions, carried orders).
+            try:
+                followup = self._sync_unwatched_us_pending()
+            except Exception as exc:
+                followup = {"error": str(exc)[:200]}
             message = "미장 자동청산 감시 대상이 없습니다."
             if watched_count > 0:
                 message = f"미장 자동청산 감시 {watched_count}건 점검 완료"
             if executed_count > 0:
                 message = f"미장 자동청산 감시로 {executed_count}건 주문을 실행했습니다."
             self._append_runtime_log("info", message, meta={"watched_count": watched_count, "executed_count": executed_count})
-            return {"executed": executed_count > 0, "executed_count": executed_count, "watched_count": watched_count, "message": message, "results": results}
+            return {"executed": executed_count > 0, "executed_count": executed_count, "watched_count": watched_count,
+                    "message": message, "results": results, "pending_followup": followup}
 
     def _latest_snapshot(self, symbol, market="KS"):
         """
@@ -9228,7 +10098,15 @@ class DomesticDaytradeEngine:
         if sync_broker:
             self._sync_broker_positions()
         state = self._state_for(symbol, market=market, seed=seed, name=name, strategy_id=strategy_id)
-        if state.get("pending_buy_order_no"):
+        us_marks = None
+        if self._is_us_market(market):
+            # A US sync stores its own result (_sync_us_pending_order) and the
+            # pass ends in _store_signal_state, which never stores over order
+            # work another pass did meanwhile (12-05 review).
+            if state.get("pending_buy_order_no"):
+                self._sync_pending_buy(state, symbol, market)
+            us_marks = self._us_order_marks(state)
+        elif state.get("pending_buy_order_no"):
             self._sync_pending_buy(state, symbol, market)
             self._store_state(state)
         override_price = max(0.0, self._safe_float(current_price_override, 0))
@@ -9291,7 +10169,9 @@ class DomesticDaytradeEngine:
             stop_loss_price = self._safe_float(state.get("stop_loss_price", 0), 0)
             recent_errors = list(state.get("recent_errors", []) or [])
             carried_overnight = position_qty > 0
+            carried_orders = self._session_carry_pending(state, market)
             state.update(self._default_state(symbol, market, seed, name=name or state.get("name", ""), strategy_id=strategy_id))
+            state.update(carried_orders)
             state["position_qty"] = position_qty
             state["avg_price"] = avg_price
             state["realized_profit"] = realized_profit
@@ -9640,7 +10520,10 @@ class DomesticDaytradeEngine:
             })
             overnight_policy = self._overnight_carry_policy(state, profile, bar, current_price=current_price, avg_price=avg_price, market=market)
             # ── 사전 예약 매도 동기화 (pending sell order 체결 확인 + 가격 이탈 취소) ──
+            _pending_order_before = state.get("pending_sell_order_no")
             _pending_status = self._sync_pending_sell(state, symbol, market, current_price=current_price)
+            if us_marks is not None and _pending_order_before:
+                us_marks["pending_sell"] = self._normalized_order_no(state.get("pending_sell_order_no"))
             _has_pending = False
             if _pending_status == "filled":
                 _filled_price_label = round(state.get("pending_sell_price", 0) or jackpot)
@@ -9668,10 +10551,19 @@ class DomesticDaytradeEngine:
                     })
                     _has_pending = True
                 else:
-                    # A market exit is already working; never cancel or resend it.
+                    # A market exit is already working; never resend it here.
+                    # (A US exit resting above the market is cancelled by the
+                    # exit watch: _us_exit_replace_check.)
+                    waiting = "주문 체결 확인 대기 중"
+                    if self._same_order_no(state.get("pending_sell_cancel_requested_order"), state.get("pending_sell_order_no")):
+                        waiting = ("주문 취소 확인됨 · 재확인 후 남은 수량 재주문" if state.get("pending_sell_cancel_seen_at")
+                                   else "주문 취소 요청 · 브로커 확인 대기 중 (확인 후 남은 수량 재주문)")
+                    if state.get("pending_sell_exit_hold_reason") and \
+                            self._same_order_no(state.get("pending_sell_exit_hold_order"), state.get("pending_sell_order_no")):
+                        waiting = f"청산 보류: {state.get('pending_sell_exit_hold_reason')}"
                     signal.update({
                         "action": "HOLD",
-                        "reason": f"{self._pending_sell_exit_action(state)} 주문 체결 확인 대기 중 · 중복 매도 방지",
+                        "reason": f"{self._pending_sell_exit_action(state)} {waiting} · 중복 매도 방지",
                         "order_qty": 0,
                     })
                     _has_pending = True
@@ -9958,6 +10850,7 @@ class DomesticDaytradeEngine:
             "bar": bar,
             "session": session,
             "feature_snapshot": feature_snapshot,
+            "us_order_marks": us_marks,
         }
 
     def _selective_paper_signal(self, symbol, market, seed, name, strategy_id, sync_broker, allow_buy):
@@ -10012,7 +10905,7 @@ class DomesticDaytradeEngine:
             state["strategy_id"] = self.strategy._normalize_strategy(strategy_id)
             state["halt_reason"] = guardrails.get("issues", [""])[0] if guardrails.get("issues") else ""
             state["updated_at"] = self._timestamp()
-            self._store_state(state)
+            self._store_signal_state(state, payload.get("us_order_marks"))
             return {
                 "symbol": symbol,
                 "market": market,
