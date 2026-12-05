@@ -61,13 +61,14 @@
             <h2>보유 종목<span class="dx-count">{{usActivePositions.length}}</span></h2>
             <small>행을 누르면 아래 판단이 바뀝니다 · 장 마감 전에 모두 청산합니다</small>
         </div>
-        <div *ngIf="usActivePositions.length === 0" class="dx-empty">{{autoStatus ? '보유 중인 미장 단타 종목이 없습니다.' : '포지션 조회를 기다리고 있습니다. 보유 없음으로 판단하지 않습니다.'}}</div>
+        <div *ngIf="usActivePositions.length === 0" class="dx-empty">{{!autoStatus ? '포지션 조회를 기다리고 있습니다. 보유 없음으로 판단하지 않습니다.' : (autoStatus.positions_verified === false ? (autoStatus.positions_message || '보유를 확인하지 못했습니다. 보유 없음으로 판단하지 마세요.') : '보유 중인 미장 단타 종목이 없습니다.')}}</div>
+        <p *ngIf="usActivePositions.length > 0 && autoStatus?.positions_message" class="dx-muted" role="status">{{autoStatus.positions_message}}</p>
         <div *ngIf="usActivePositions.length > 0" class="dx-table-wrap">
             <table class="dx-table">
                 <thead><tr><th>종목</th><th>전략</th><th class="num">수량</th><th class="num">평단</th><th class="num">현재가</th><th class="num">평가손익</th><th>자동매매</th></tr></thead>
                 <tbody>
                     <tr *ngFor="let item of usActivePositions" class="is-click" [class.is-selected]="item.symbol === symbol" (click)="selectSymbol(item.symbol)">
-                        <td><div class="dx-sym"><strong>{{item.symbol}}</strong><small>{{item.name && item.name !== item.symbol ? item.name : ''}}</small></div></td>
+                        <td><div class="dx-sym"><strong>{{item.symbol}}</strong><small>{{item.name && item.name !== item.symbol ? item.name : ''}}</small><small *ngIf="item.status_label" class="dx-down">{{item.status_label}}</small></div></td>
                         <td><span class="dx-strategy">{{shortStrategy(item.strategy_id)}}</span></td>
                         <td class="num">{{item.position_qty || item.qty || 0}}주</td>
                         <td class="num">{{formatUsd(item.avg_price || 0)}}</td>

@@ -23,6 +23,31 @@ def _require_paper():
         wiz.response.status(409, message="미장 추세 보유는 모의투자 서버에서만 운용합니다.", paper_url=_PAPER_ORIGIN + "/us-trend")
 
 
+def _ledger_sleeves(ledger):
+    """Sleeves as UsTrendHold.snapshot() lists them, read from the saved ledger.
+
+    Until the worker publishes its first snapshot (server start, worker
+    stopped) the page fell back to the ledger with sleeves=[], so held
+    QLD/SSO showed as "첫 판단을 준비하고 있습니다"."""
+    rows = []
+    by_index = ((ledger.get("signals") or {}).get("by_index") or {})
+    for etf, s in (ledger.get("sleeves") or {}).items():
+        s = s or {}
+        qty = int(float(s.get("qty") or 0))
+        price = float(s.get("last_price") or 0)
+        cash = float(s.get("cash") or 0)
+        value = cash + qty * price
+        rows.append({"etf": etf, "index": s.get("index", ""), "qty": qty, "cash": round(cash, 2), "price": price,
+                     "value": round(value, 2), "alloc_usd": s.get("alloc_usd"),
+                     "unrealized_usd": round(qty * price - float(s.get("cost_usd") or 0), 2) if qty else 0.0,
+                     "realized_usd": round(float(s.get("realized_usd") or 0), 2), "trades": s.get("trades", 0),
+                     "wins": s.get("wins", 0), "pending": bool(s.get("pending")), "signal": by_index.get(s.get("index")) or {},
+                     "target_w": s.get("target_w"), "weight": round(qty * price / value, 3) if value > 0 else 0.0,
+                     "last_session": s.get("last_session", ""), "last_reason": s.get("last_reason", ""),
+                     "from_ledger": True})
+    return rows
+
+
 def _events(trading):
     rows = trading.db("trade_log").rows(event_type__startswith="USTH_", orderby="created", order="DESC", dump=40) or []
     return [{"created": str(r.get("created", ""))[:19], "symbol": r.get("symbol", ""), "event_type": r.get("event_type", ""),
@@ -45,7 +70,8 @@ def status():
             ledger = trading.us_trend_hold_ledger()
             if ledger:
                 snap = {"equity": ledger.get("equity", 0), "peak_equity": ledger.get("peak_equity", 0),
-                        "seed_usd": ledger.get("seed_usd", 0), "sleeves": [], "decisions": ledger.get("decisions", [])[-20:],
+                        "seed_usd": ledger.get("seed_usd", 0), "sleeves": _ledger_sleeves(ledger),
+                        "decisions": ledger.get("decisions", [])[-20:],
                         "equity_days": ledger.get("equity_days", [])[-250:], "last_error": ledger.get("last_error", "")}
         payload["engine"] = snap
         payload["events"] = _events(trading)

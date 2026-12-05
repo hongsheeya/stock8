@@ -15,6 +15,14 @@ _US_AUTO_STATUS_CACHE = {}
 _US_SNAPSHOT_CACHE = {}
 _US_BOOTSTRAP_CACHE = {}
 _US_MODEL_RANKING_CACHE = {}
+# 12-05 PAPER: the page listed only the day-trade ledger (live_state.json)
+# while the dashboard merged the KIS balance, so SMX 159 sat on the
+# dashboard and the page said "no holdings". Holdings now come from both.
+_US_BROKER_HOLDINGS_CACHE = {}
+_US_BROKER_HOLDINGS_TTL_SEC = 60.0
+_US_BROKER_HOLDINGS_TIMEOUT_SEC = 8.0
+_US_LAST_GOOD_POSITIONS = {}
+_US_LAST_GOOD_MAX_AGE_SEC = 1800.0
 _SINGLEFLIGHT_EVENTS = {}
 _SINGLEFLIGHT_LOCK = _threading.Lock()
 _US_LIVE_STATUS_TTL_SEC = 12.0
@@ -400,8 +408,19 @@ def _build_us_daily_payload(target_date="", sync_broker=True):
         return cached_payload
     summary = _load_daily_trade_summary(target_date=session_date, include_valuation=False, sync_broker=sync_broker)
     if isinstance(summary, dict):
-        us_trades = [t for t in (summary.get("trades", []) or []) if str(t.get("market", "KS")).upper() in ("US", "NASD", "NYSE")]
-        us_positions = [p for p in (summary.get("remaining_positions", []) or []) if str(p.get("market", "KS")).upper() in ("US", "NASD", "NYSE")]
+        engine = _engine()
+
+        def _is_us(row):
+            # remaining_positions rows carry no "market"; defaulting them to KS
+            # dropped every US carry-over (SMX 159 → "잔여포지션 0건").
+            try:
+                return engine._market_key(row.get("market", ""), row.get("symbol", "")) == "US"
+            except Exception:
+                return str(row.get("market", "") or "").upper() in ("US", "NASD", "NYSE", "AMEX")
+
+        # period_trade_summary() names its rows "logs"; only the fallback says "trades".
+        us_trades = [t for t in (summary.get("trades") or summary.get("logs") or []) if _is_us(t)]
+        us_positions = [p for p in (summary.get("remaining_positions", []) or []) if _is_us(p)]
         wins = len([x for x in us_trades if float(x.get("pnl_net", 0) or 0) > 0])
         losses = len([x for x in us_trades if float(x.get("pnl_net", 0) or 0) < 0])
         decisions = wins + losses
@@ -440,17 +459,272 @@ def _us_managed_positions(engine):
             and str(p.get("market", "US")).upper() == "US"]
 
 
-def _build_us_auto_status_payload(engine=None, trading=None):
+def _us_ledger_view(engine):
+    """Ledger rows, the raw state map and why the ledger is unknown ("" if read).
+
+    _load_state_map() answers {} both when nothing is held and when it could
+    not look: PAPER hides the shared file from a request whose admin check
+    failed (that answer is cached for 60 s) and a failed read falls back to
+    {}. Only the first case may be shown as "no holdings"."""
+    try:
+        rows = _us_managed_positions(engine)
+        state_map = engine._load_state_map() or {}
+    except Exception as e:
+        return [], {}, f"단타 장부를 읽지 못했습니다 ({str(e)[:80]})"
+    if rows or state_map:
+        return rows, state_map, ""
+    try:
+        visible = bool(engine._daytrade_state_visible())
+    except Exception:
+        visible = False
+    if not visible:
+        # The page guard already confirmed an admin; this is a failed check.
+        return [], {}, "단타 장부 접근 확인이 지연되었습니다"
+    try:
+        path = engine._state_path()
+        fs = engine._fs()
+        text = fs.read.text(path, default="") if fs.exists(path) else ""
+    except Exception:
+        text = None
+    if text is None or len(str(text).strip()) > 2:
+        return [], {}, "단타 장부 파일을 읽지 못했습니다"
+    return [], state_map, ""
+
+
+def _us_account_scope(engine):
+    """Cache scope: one broker account (LIVE ledgers are per account)."""
+    try:
+        return str(engine.struct.live_data_scope or "default")
+    except Exception:
+        return "default"
+
+
+def _us_broker_holdings(engine, allow_fetch=True):
+    """US holdings from the KIS balance: (rows, error, checked_at).
+
+    rows is None when the balance is unknown; never [] for a failed read.
+    get_balance() raises unless all three exchanges answered."""
+    scope = _us_account_scope(engine)
+    entry = _US_BROKER_HOLDINGS_CACHE.get(scope)
+    if isinstance(entry, dict) and _time.monotonic() - float(entry.get("ts", 0.0) or 0.0) < _US_BROKER_HOLDINGS_TTL_SEC:
+        return _copy.deepcopy(entry.get("rows", [])), "", entry.get("at", "")
+    if not allow_fetch:
+        return None, "", ""
+
+    def _fetch():
+        broker = engine._broker()
+        options = getattr(broker, "request_options", None)
+        if callable(options):
+            with options(timeout=_US_BROKER_HOLDINGS_TIMEOUT_SEC, retries=0):
+                balance = broker.get_balance()
+        else:
+            balance = broker.get_balance()
+        holdings = balance.get("holdings") if isinstance(balance, dict) else None
+        if not isinstance(holdings, list):
+            raise RuntimeError("해외 잔고 응답에 보유 목록이 없습니다")
+        rows = []
+        for item in holdings:
+            symbol = str((item or {}).get("symbol", "") or "").strip().upper()
+            try:
+                qty = int(float((item or {}).get("qty", 0) or 0))
+            except (TypeError, ValueError):
+                qty = 0
+            if symbol and qty > 0:
+                rows.append({**dict(item), "symbol": symbol, "qty": qty})
+        stamp = _kst_now().strftime("%H:%M:%S")
+        _US_BROKER_HOLDINGS_CACHE[scope] = {"ts": _time.monotonic(), "rows": _copy.deepcopy(rows), "at": stamp}
+        return rows
+
+    try:
+        rows, is_leader = _singleflight(f"us_broker_holdings:{scope}", _fetch, timeout_sec=_US_BROKER_HOLDINGS_TIMEOUT_SEC + 5)
+    except Exception as e:
+        return None, f"브로커 잔고 조회 실패 ({str(e)[:80]})", ""
+    entry = _US_BROKER_HOLDINGS_CACHE.get(scope) or {}
+    if not is_leader:
+        if isinstance(entry, dict) and _time.monotonic() - float(entry.get("ts", 0.0) or 0.0) < _US_BROKER_HOLDINGS_TTL_SEC:
+            return _copy.deepcopy(entry.get("rows", [])), "", entry.get("at", "")
+        return None, "브로커 잔고 조회가 지연되었습니다", ""
+    return _copy.deepcopy(rows), "", entry.get("at", "")
+
+
+def _us_order_status_label(state):
+    """Open order on the ledger, e.g. a stop-loss sell still waiting for its fill."""
+    state = state or {}
+
+    def _num(value):
+        try:
+            return float(value or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _when(value):
+        text = str(value or "")
+        return f" · {text[5:16]} 접수" if len(text) >= 16 else ""
+
+    if state.get("pending_sell_order_no"):
+        kind = str(state.get("pending_sell_type", "") or "").upper()
+        name = "손절 매도" if "STOP" in kind else ("전량 매도" if kind == "SELL_FULL" else "매도")
+        qty = int(_num(state.get("pending_sell_qty", 0)))
+        limit = _num(state.get("pending_sell_limit_price", 0))
+        price = f" · 지정가 ${limit:,.2f}" if limit > 0 else ""
+        return f"{name} 체결 대기 {qty}주{price}{_when(state.get('pending_sell_placed_at'))}"
+    if state.get("pending_buy_order_no"):
+        qty = int(_num(state.get("pending_buy_qty", 0)))
+        return f"매수 체결 대기 {qty}주{_when(state.get('pending_buy_placed_at'))}"
+    return ""
+
+
+def _us_order_fields(state):
+    state = state or {}
+    fields = {}
+    for key in ("pending_sell_order_no", "pending_sell_type", "pending_sell_qty", "pending_sell_price",
+                "pending_sell_limit_price", "pending_sell_placed_at", "pending_buy_order_no",
+                "pending_buy_qty", "pending_buy_placed_at"):
+        if state.get(key) not in (None, "", 0, 0.0):
+            fields[key] = state.get(key)
+    return fields
+
+
+def _merge_us_positions(engine, ledger_rows, state_map, broker_rows):
+    """Ledger rows plus KIS holdings, quantities and prices broker-first.
+
+    A ledger row the balance does not list stays visible with a warning; a
+    KIS holding the ledger misses is shown unless another strategy owns it
+    (SOXL, open infinite-buy cycles, PAPER trend hold)."""
+    def _num(value):
+        try:
+            return float(value or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    broker_by_symbol = {row["symbol"]: row for row in (broker_rows or [])}
+    merged, seen = [], set()
+    for row in ledger_rows or []:
+        item = dict(row)
+        symbol = str(item.get("symbol", "") or "").strip().upper()
+        state = state_map.get(f"{item.get('symbol', '')}.US") or state_map.get(f"{symbol}.US") or {}
+        item.update(_us_order_fields(state))
+        notes = [_us_order_status_label(state)]
+        ledger_qty = int(_num(item.get("position_qty", 0)))
+        item["ledger_qty"] = ledger_qty
+        broker = broker_by_symbol.get(symbol)
+        if broker_rows is not None and broker is None:
+            item["broker_qty"] = 0
+            notes.append("KIS 잔고에 없음 · 장부 확인 필요")
+        elif broker is not None:
+            qty = int(broker["qty"])
+            item["broker_qty"] = qty
+            item["position_qty"] = qty
+            avg = _num(broker.get("avg_price", 0)) or _num(item.get("avg_price", 0))
+            price = _num(broker.get("current_price", 0)) or _num(item.get("current_price", 0)) or avg
+            item["avg_price"] = round(avg, 4)
+            item["current_price"] = round(price, 4)
+            profit = _num(broker.get("profit_loss", 0))
+            item["pnl"] = round(profit if abs(profit) > 1e-9 else (price - avg) * qty, 2)
+            item["pnl_pct"] = round((price - avg) / avg * 100, 2) if avg > 0 else 0.0
+            item["source"] = "ledger+broker"
+            if qty != ledger_qty:
+                notes.append(f"장부 {ledger_qty}주 · KIS {qty}주")
+        item["status_label"] = " · ".join(n for n in notes if n)
+        merged.append(item)
+        seen.add(symbol)
+
+    for broker in broker_rows or []:
+        symbol = broker["symbol"]
+        if symbol in seen or symbol == "SOXL":
+            continue
+        try:
+            if engine._is_infinite_buy_symbol(symbol, "US"):
+                continue
+        except Exception:
+            continue  # Ownership unknown: never relabel another strategy's shares.
+        state = state_map.get(f"{symbol}.US") or {}
+        qty = int(broker["qty"])
+        avg = _num(broker.get("avg_price", 0))
+        price = _num(broker.get("current_price", 0)) or avg
+        profit = _num(broker.get("profit_loss", 0))
+        notes = ["KIS 잔고 · 단타 장부에 수량 없음", _us_order_status_label(state)]
+        merged.append({
+            "symbol": symbol,
+            "market": "US",
+            "name": str(broker.get("name", "") or state.get("name", "") or symbol),
+            "strategy_id": state.get("strategy_id", ""),
+            "position_qty": qty,
+            "ledger_qty": 0,
+            "broker_qty": qty,
+            "avg_price": round(avg, 4),
+            "current_price": round(price, 4),
+            "pnl": round(profit if abs(profit) > 1e-9 else (price - avg) * qty, 2),
+            "pnl_pct": round((price - avg) / avg * 100, 2) if avg > 0 else 0.0,
+            "source": "broker",
+            "broker_only": True,
+            **_us_order_fields(state),
+            "status_label": " · ".join(n for n in notes if n),
+        })
+    return merged
+
+
+def _us_positions_view(engine, verify_broker=False):
+    """Holdings for the page, and whether an empty list really means none.
+
+    The KIS balance is read when asked (background refresh) or whenever the
+    ledger alone would show nothing; otherwise a fresh cached balance is
+    merged. A failed read never turns into an empty list: the last list
+    confirmed by both sources is kept (marked stale) instead."""
+    ledger_rows, state_map, ledger_error = _us_ledger_view(engine)
+    allow_fetch = bool(verify_broker or ledger_error or not ledger_rows)
+    broker_rows, broker_error, checked_at = _us_broker_holdings(engine, allow_fetch=allow_fetch)
+    rows = _merge_us_positions(engine, ledger_rows, state_map, broker_rows)
+    broker_ok = broker_rows is not None
+    ledger_ok = not ledger_error
+    notes = [n for n in (ledger_error, broker_error) if n]
+    stale = False
+    scope = _us_account_scope(engine)
+    if ledger_ok and broker_ok:
+        _US_LAST_GOOD_POSITIONS[scope] = {"ts": _time.monotonic(), "rows": _copy.deepcopy(rows),
+                                            "at": _kst_now().strftime("%H:%M:%S")}
+    elif not ledger_ok and not broker_ok:
+        last = _US_LAST_GOOD_POSITIONS.get(scope)
+        if isinstance(last, dict) and _time.monotonic() - float(last.get("ts", 0.0) or 0.0) < _US_LAST_GOOD_MAX_AGE_SEC:
+            rows = []
+            for row in _copy.deepcopy(last.get("rows", [])):
+                row["stale"] = True
+                row["status_label"] = " · ".join(n for n in (row.get("status_label", ""), f"{last.get('at', '')} 확인값") if n)
+                rows.append(row)
+            stale = True
+            notes.append(f"마지막으로 확인한 {last.get('at', '')} 보유를 표시합니다")
+    if not ledger_ok and broker_ok:
+        notes.append("KIS 잔고 기준으로 표시합니다")
+    verified = ledger_ok and broker_ok
+    if not verified and not rows:
+        notes.append("보유 없음으로 판단하지 마세요")
+    if verified:
+        source = "ledger+broker"
+    elif stale:
+        source = "last_good"
+    else:
+        source = "ledger" if ledger_ok else ("broker" if broker_ok else "unknown")
+    return {
+        "active_positions": rows,
+        "positions_verified": verified,
+        "positions_source": source,
+        "positions_checked_at": checked_at,
+        "positions_message": " · ".join(notes),
+    }
+
+
+def _build_us_auto_status_payload(engine=None, trading=None, verify_broker=False):
     engine = engine or _engine()
     us_auto_enabled = engine.auto_enabled(market="US")
-    cache_key = f"default:{int(bool(us_auto_enabled))}"
+    cache_key = f"{_us_account_scope(engine)}:{int(bool(us_auto_enabled))}:{int(bool(verify_broker))}"
     cached_payload, _ = _cache_get(_US_AUTO_STATUS_CACHE, cache_key, _US_AUTO_STATUS_TTL_SEC)
     if isinstance(cached_payload, dict):
         return cached_payload
     engine = engine or _engine()
     trading = trading or _get_struct().trading
     us_auto_enabled = engine.auto_enabled(market="US")
-    active_positions = _us_managed_positions(engine)
+    positions_view = _us_positions_view(engine, verify_broker=verify_broker)
+    active_positions = positions_view["active_positions"]
     worker_status = trading.worker_status() or {}
     kis_status = (engine.check_kis_connection() if us_auto_enabled else
                   {"connected": None, "deferred": True, "message": "자동매매 OFF · 연결 검증 미실행"})
@@ -489,6 +763,10 @@ def _build_us_auto_status_payload(engine=None, trading=None):
     payload = {
         "us_auto_enabled": us_auto_enabled,
         "active_positions": active_positions,
+        "positions_verified": positions_view["positions_verified"],
+        "positions_source": positions_view["positions_source"],
+        "positions_checked_at": positions_view["positions_checked_at"],
+        "positions_message": positions_view["positions_message"],
         "worker_status": worker_status,
         "kis_status": kis_status,
         "market_open": market_open,
@@ -645,7 +923,8 @@ def _build_us_snapshot_payload(symbol="TQQQ", strategy="us_premarket", seed=_US_
         resolved_engine = engine or _engine()
         resolved_service = service or _daytrade()
         resolved_trading = trading or _get_struct().trading
-        auto_payload = _build_us_auto_status_payload(engine=resolved_engine, trading=resolved_trading)
+        # Background refresh: cross-check the ledger with the KIS balance.
+        auto_payload = _build_us_auto_status_payload(engine=resolved_engine, trading=resolved_trading, verify_broker=True)
         daily_payload = _build_us_daily_payload(sync_broker=force_refresh)
         verify_payload = _build_us_verify_payload(
             symbol=symbol,
@@ -715,15 +994,16 @@ def us_bootstrap():
                 trading.set_config("daytrade_us_default_seed", round(seed, 2), description="미장 단타 기본 요청 시드")
                 defaults = service.us_defaults()
                 seed = _normalized_us_seed(defaults.get("seed", seed), service=service)
-            try:
-                active_positions = _us_managed_positions(engine)
-            except Exception:
-                active_positions = []
+            # Control state must not depend on the slow quote/P&L snapshot.
+            # Otherwise an enabled worker is rendered as OFF until it finishes.
+            # Its holdings (ledger + KIS balance) also pick the default symbol.
+            auto_status = _build_us_auto_status_payload(engine=engine, trading=trading)
+            active_positions = list(auto_status.get("active_positions", []) or [])
             if active_positions:
                 first = active_positions[0]
-                default_symbol = first.get("symbol", default_symbol)
-                default_name = first.get("name", default_name)
-                default_strategy = first.get("strategy_id", default_strategy)
+                default_symbol = first.get("symbol") or default_symbol
+                default_name = first.get("name") or default_name
+                default_strategy = first.get("strategy_id") or default_strategy
             kis_status = (engine.check_kis_connection() if engine.auto_enabled(market="US") else
                           {"connected": None, "deferred": True, "message": "자동매매 OFF · 연결 검증 미실행"})
             budget_status = _enrich_budget_status(engine, engine.shared_budget_status(requested_seed=seed, use_cache_only=(persist_seed is False), market="US"), market="US")
@@ -733,10 +1013,8 @@ def us_bootstrap():
             snapshot, _snapshot_age = _cache_get(_US_SNAPSHOT_CACHE, snapshot_key, _US_SNAPSHOT_TTL_SEC)
             if not isinstance(snapshot, dict):
                 snapshot = {}
-            # Control state must not depend on the slow quote/P&L snapshot.
-            # Otherwise an enabled worker is rendered as OFF until it finishes.
             snapshot = dict(snapshot)
-            snapshot["auto_status"] = _build_us_auto_status_payload(engine=engine, trading=trading)
+            snapshot["auto_status"] = auto_status
         except Exception as e:
             wiz.response.status(500, message=str(e))
         payload = {
@@ -1053,7 +1331,7 @@ def us_toggle_auto():
 
 def us_get_auto_status():
     try:
-        payload = _build_us_auto_status_payload()
+        payload = _build_us_auto_status_payload(verify_broker=True)
     except Exception as e:
         wiz.response.status(400, message=str(e))
     wiz.response.status(200, **payload)
