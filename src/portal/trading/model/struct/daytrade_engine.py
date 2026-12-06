@@ -6,6 +6,8 @@ import datetime
 import json
 import math
 import os
+import re
+import shutil
 import sys
 import threading
 import time as _clock
@@ -26,7 +28,35 @@ _READOPT_GRACE_SEC = 180.0
 _FLAT_HISTORY_LAG_SEC = 1800.0
 # Process-wide USD/KRW so the yfinance fallback is not hit on every signal tick.
 _USD_KRW_CACHE = sys.__dict__.setdefault("_stock8_daytrade_usd_krw", {})
+# Ledger paths the balance sync found unreadable and alerted the owner about;
+# cleared by the next sync that reads the ledger (one alert per spell).
+_UNREAD_LEDGER_ALERTS = sys.__dict__.setdefault("_stock8_daytrade_unread_ledger_alerts", {})
 _PAPER_CONTINUOUS = _PAPER_MODE and str(os.environ.get("STOCK8_PAPER_CONTINUOUS", "true") or "true").lower() in ("1", "true", "yes", "on")
+
+
+class _UnreadState(dict):
+    """The empty map _load_state_map returns when the ledger file exists but
+    could not be read or is malformed. Callers that act on what the ledger
+    lacks (the balance sync and its save, the unlock notice) check `unread`
+    instead of taking it for an empty ledger. A missing file is a plain
+    empty dict (nothing recorded yet), as is a PAPER non-admin request.
+    The mark travels with the map into _save_state_map, which keeps a copy
+    of the unreadable file and alerts before saving over it. Read-modify-save
+    callers take the map from _state_map_for_update (never `or {}`, which
+    would drop the mark)."""
+    unread = True
+
+
+def _state_unread(state_map):
+    return bool(getattr(state_map, "unread", False))
+
+
+def _state_json_default(value):
+    # season's fs.write.json default: dates as text. Anything else is not
+    # JSON and fails before the ledger file is touched.
+    if isinstance(value, datetime.date):
+        return value.strftime('%Y-%m-%d %H:%M:%S')
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
 
 
 class DomesticDaytradeEngine:
@@ -402,21 +432,211 @@ class DomesticDaytradeEngine:
 
     def _load_state_map(self):
         if not self._daytrade_state_visible():
+            # PAPER non-admin: no day-trade ledger of theirs (day trading is
+            # admin-only); writes are refused by _save_state_map as before.
             return {}
         with self._global_lock("state_io"):
             fs = self._fs()
             if fs.exists(self._state_path()) == False:
                 return {}
-            return fs.read.json(self._state_path(), default={}) or {}
+            # 12-05 review R3: a failed read used to return {} like an empty
+            # ledger; the balance sync would then show every LIVE holding as
+            # the user's own. Callers still get an empty dict, marked unread.
+            try:
+                payload = fs.read.json(self._state_path())
+            except Exception:
+                return _UnreadState()  # the file could not be opened or read
+            # season's fs.read.json returns None, without raising, when the
+            # text is not JSON (a file cut mid-write, an empty file); a file
+            # holding `null` is no ledger either. The file exists (above),
+            # so None is never "nothing recorded yet" (12-06 re-review).
+            if not isinstance(payload, dict):
+                return _UnreadState()
+            return payload
+
+    def _state_map_for_update(self):
+        """_load_state_map() for a read-modify-save. Never `or {}`: an empty
+        unread map is falsy, and swapping it for a plain dict would drop the
+        mark _save_state_map keeps the unreadable file by."""
+        state_map = self._load_state_map()
+        return state_map if isinstance(state_map, dict) else {}
+
+    # Atomic ledger save: os.replace attempts, and the pause before attempt n+1.
+    _STATE_REPLACE_ATTEMPTS = 5
+    _STATE_REPLACE_DELAY_SEC = 0.02
 
     def _save_state_map(self, payload):
+        """Store the ledger: atomically (_write_state_file), and never over an
+        unreadable file without a copy of it (12-06 order-safety re-review).
+
+        A map read from an unreadable file (_UnreadState) holds only what its
+        caller added; saving it drops every other symbol's order history,
+        and in LIVE those engine positions then read as the user's own (no
+        stop-loss, no close rule). It is still saved, since refusing could
+        lose the pending row of an order just sent and invite a duplicate
+        entry, but first the file is copied to live_state.json.unread-<time>
+        next to it, and the save is logged as an error and sent to the
+        owner once. The mark travels with the map, so this covers every
+        save path."""
         if not self._daytrade_state_visible():
             # Never let a non-admin request write (and so wipe) the shared file.
             raise RuntimeError("단타 상태는 관리자만 변경할 수 있습니다.")
+        unread = _state_unread(payload)
+        kept = None
         with self._global_lock("state_io"):
             fs = self._fs()
             fs.makedirs(self._data_root())
-            fs.write.json(self._state_path(), payload)
+            if unread:
+                kept = self._keep_unread_state_file(fs)
+            try:
+                replace_error = self._write_state_file(fs, payload)
+            except Exception as exc:
+                kept_save = getattr(exc, "state_kept_path", "")
+                if kept_save:
+                    try:
+                        self._append_runtime_log(
+                            "error",
+                            f"단타 장부 저장이 실패했습니다(파일 교체와 직접 덮어쓰기 모두 실패). 장부가 비었을 수 있습니다. "
+                            f"이번 저장 내용은 {os.path.basename(kept_save)}에 남겼습니다: {str(exc)[:160]}",
+                            market="KS", dedup_sec=0, meta={"kept_save": kept_save})
+                    except Exception:
+                        pass
+                if unread:
+                    self._report_unread_state_save(payload, kept, error=exc)
+                raise
+        if unread:
+            self._report_unread_state_save(payload, kept)
+        if replace_error is not None:
+            try:
+                self._append_runtime_log(
+                    "warning",
+                    f"단타 장부 파일 교체가 {self._STATE_REPLACE_ATTEMPTS}번 거부되어 기존 방식(파일 직접 덮어쓰기)으로 "
+                    f"저장했습니다. 다른 프로세스가 파일을 열고 있었을 수 있습니다: {str(replace_error)[:160]}",
+                    market="KS", dedup_sec=300)
+            except Exception:
+                pass
+
+    def _write_state_file(self, fs, payload, sleep=None):
+        """Write the ledger atomically: a temporary file in the same folder,
+        flushed and fsynced, then os.replace() over live_state.json.
+
+        season's fs.write.json empties the file and then writes it; a crash
+        or a full disk in between left a broken ledger, which reads as
+        unread. The text is fs.write.json's (indent 4, ASCII), so every
+        reader is unchanged. Windows refuses the replace while another
+        process holds the file open (a reader, antivirus, the indexer): a few
+        short retries, then the old in-place write, so the save is not lost.
+        Returns the last replace error when that fallback was used, else
+        None. If the in-place write fails too, the temporary file (this save,
+        whole) is kept as live_state.json.unsaved-<time> and the error,
+        carrying state_kept_path, is raised. A payload that is not JSON
+        fails before any file is touched."""
+        sleep = sleep or _clock.sleep
+        rel_path = self._state_path()
+        text = json.dumps(payload, default=_state_json_default, indent=4)
+        path = fs.abspath(rel_path)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        leave_tmp = False
+        try:
+            with open(tmp, "w", encoding="utf-8") as handle:
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
+            replace_error = None
+            for attempt in range(self._STATE_REPLACE_ATTEMPTS):
+                try:
+                    os.replace(tmp, path)
+                    return None
+                except OSError as exc:
+                    replace_error = exc
+                    if attempt < self._STATE_REPLACE_ATTEMPTS - 1:
+                        sleep(self._STATE_REPLACE_DELAY_SEC * (attempt + 1))
+            try:
+                fs.write.json(rel_path, payload)
+            except Exception as exc:
+                # The in-place write may have emptied the ledger; the
+                # temporary file holds this save whole. Keep it under its
+                # own name (the next save reuses the temporary name).
+                kept_path = self._keep_unsaved_state_file(tmp, path)
+                leave_tmp = bool(kept_path) and kept_path == tmp
+                try:
+                    exc.state_kept_path = kept_path
+                except Exception:
+                    pass
+                raise
+            return replace_error
+        finally:
+            if not leave_tmp and os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+
+    def _keep_unsaved_state_file(self, tmp, path):
+        """Move a fully written temporary ledger that could not be put in
+        place to live_state.json.unsaved-<YYYYMMDD-HHMMSS>, for recovery.
+        Returns its path, or the temporary path left as it is when the move
+        fails, or "" when there is no such file."""
+        if not os.path.exists(tmp):
+            return ""
+        try:
+            stamp = self._now().strftime("%Y%m%d-%H%M%S")
+            target = f"{path}.unsaved-{stamp}"
+            serial = 1
+            while os.path.exists(target):
+                serial += 1
+                target = f"{path}.unsaved-{stamp}-{serial}"
+            os.replace(tmp, target)
+            return target
+        except Exception:
+            return tmp
+
+    def _keep_unread_state_file(self, fs):
+        """Copy the ledger file that could not be read to
+        live_state.json.unread-<YYYYMMDD-HHMMSS> in the same folder, before a
+        save replaces it. A copy, not a move: until the save's replace the
+        original stays where it is. Returns {"path", "error"}."""
+        try:
+            path = fs.abspath(self._state_path())
+            if not os.path.isfile(path):
+                return {"path": "", "error": "파일 없음"}
+            stamp = self._now().strftime("%Y%m%d-%H%M%S")
+            target = f"{path}.unread-{stamp}"
+            serial = 1
+            while os.path.exists(target):
+                serial += 1
+                target = f"{path}.unread-{stamp}-{serial}"
+            shutil.copy2(path, target)
+            return {"path": target, "error": ""}
+        except Exception as exc:
+            return {"path": "", "error": str(exc)[:160] or type(exc).__name__}
+
+    def _report_unread_state_save(self, payload, kept, error=None):
+        """One error log and one owner alert per save over an unreadable
+        ledger. Best effort; display only."""
+        kept = kept or {}
+        keys = sorted(str(key) for key in (payload or {}).keys())
+        shown = ", ".join(keys[:10]) + (f" 외 {len(keys) - 10}개" if len(keys) > 10 else "")
+        if kept.get("path"):
+            kept_text = f"기존 파일은 {os.path.basename(kept['path'])}(으)로 보관했습니다"
+        else:
+            kept_text = f"기존 파일을 보관하지 못했습니다({kept.get('error') or '사유 불명'})"
+        if error is not None:
+            result_text = f"저장도 실패했습니다: {str(error)[:120]}"
+        else:
+            result_text = f"이번 저장에 담긴 종목은 {shown or '없음'}뿐입니다"
+        message = (f"단타 장부(live_state.json)를 읽지 못한 채 저장했습니다. {kept_text}. {result_text}. "
+                   "다른 종목의 엔진 주문 이력이 빠졌을 수 있어, 엔진이 산 주식도 개인 보유로 분류되어 "
+                   "자동 손절·장마감 정리에서 빠질 수 있습니다. 보관 파일과 비교해 장부를 복구하세요.")
+        try:
+            self._append_runtime_log("error", message, market="KS", dedup_sec=0,
+                                     meta={"ledger_unread": True, "kept": kept.get("path", ""),
+                                           "kept_error": kept.get("error", ""), "saved_keys": keys[:20],
+                                           "save_error": str(error)[:200] if error is not None else ""})
+        except Exception:
+            pass
+        self._notify_owner(message, market="KS")
 
     def _now(self):
         return _TIME.now()
@@ -2769,7 +2989,7 @@ class DomesticDaytradeEngine:
         prefix = "pending_buy" if side == "BUY" else "pending_sell"
         key = self._state_key(state.get("symbol") or symbol, state.get("market") or "US")
         with self._global_lock("state_io"):
-            current = self._load_state_map() or {}
+            current = self._state_map_for_update()
             live = current.get(key)
             if not isinstance(live, dict):
                 # Nothing stored for the symbol (a state the caller built).
@@ -2801,7 +3021,7 @@ class DomesticDaytradeEngine:
         fill is booked once. Returns the outcome, "expired", or "moved" when
         the stored state no longer waits for this order."""
         with self._global_lock("state_io"):
-            current = self._load_state_map() or {}
+            current = self._state_map_for_update()
             state = current.get(key)
             if not isinstance(state, dict) or not self._same_order_no(state.get(prefix + "_order_no"), order_no):
                 return "moved"
@@ -3424,7 +3644,7 @@ class DomesticDaytradeEngine:
         order_no. Queries and cancels run outside the state lock; merging a
         stale copy back would undo what a concurrent sync settled."""
         with self._global_lock("state_io"):
-            current = self._load_state_map() or {}
+            current = self._state_map_for_update()
             live = current.get(key)
             if not isinstance(live, dict) or not self._same_order_no(live.get("pending_sell_order_no"), order_no):
                 return False
@@ -3724,7 +3944,7 @@ class DomesticDaytradeEngine:
             return
         self._us_exit_replace_save(key, order_no, lambda live: self._us_exit_hold(live, symbol, order_no, reason))
 
-    def _notify_owner(self, text):
+    def _notify_owner(self, text, market="US"):
         """Best effort, never raises: the Discord webhook the owner already set
         for coin and trade-verification alerts (struct.coin_alert_settings),
         through the shared notifier queue. Nothing without a webhook or a
@@ -3737,7 +3957,8 @@ class DomesticDaytradeEngine:
             webhook = str((struct.coin_alert_settings(owner) or {}).get("webhook", "") or "")
             if not webhook:
                 return False
-            prefix = "[stock8 미장 단타·모의]" if _PAPER_MODE else "[stock8 미장 단타]"
+            lane = "미장 단타" if self._is_us_market(market) else "국장 단타"
+            prefix = f"[stock8 {lane}·모의]" if _PAPER_MODE else f"[stock8 {lane}]"
             return bool(struct.model("notifier").shared().discord(webhook, f"{prefix} {text}"))
         except Exception:
             return False
@@ -4019,6 +4240,18 @@ class DomesticDaytradeEngine:
             holdings.append(row)
 
         state_map = self._load_state_map()
+        if _state_unread(state_map):
+            # 12-05 review R3: an unreadable ledger is not an empty one. Read
+            # as empty, every holding would lack engine evidence and be shown
+            # as the user's own (LIVE), or be adopted afresh (PAPER).
+            try:
+                self._append_runtime_log("warning", "단타 장부를 읽지 못해 이번 잔고 동기화를 건너뜁니다 (장부 변경 없음).",
+                                         dedup_sec=600)
+            except Exception:
+                pass
+            self._alert_unread_ledger_once()
+            return
+        _UNREAD_LEDGER_ALERTS.pop(self._unread_ledger_alert_key(), None)
         # What this sync changes is stored onto a fresh read under the state
         # lock (_save_broker_sync); top-level fields only, so a shallow copy.
         before_map = {key: dict(value) for key, value in state_map.items() if isinstance(value, dict)}
@@ -4031,6 +4264,13 @@ class DomesticDaytradeEngine:
             us_default_strategy = self.strategy.us_defaults().get("strategy", "us_premarket")
         except Exception:
             us_default_strategy = "us_premarket"
+
+        # Read once, only when a PAPER balance without engine evidence needs it.
+        permissions = None
+        # (symbol, market, prev managed qty, balance qty, alert, last exit):
+        # every new mark of the user's own shares, logged after the save
+        # (12-05 review R1).
+        marked = []
 
         # 브로커에 있는 종목 키셋 (qty > 0)
         broker_keys = set()
@@ -4059,9 +4299,12 @@ class DomesticDaytradeEngine:
             rebuilt_qty = self._safe_int(rebuilt.get("qty", 0), 0)
             rebuilt_avg = self._safe_float(rebuilt.get("avg_price", 0), 0)
 
+            was_marked_qty = self._safe_int(state.get("broker_unmanaged_qty", 0), 0) \
+                if state.get("broker_unmanaged_position") else 0
             state["symbol"] = symbol
             state["market"] = market
             state.pop("broker_absent_since", None)
+            state.pop("broker_unmanaged_absent_since", None)
             state["name"] = item.get("name", state.get("name", "") or self.strategy.symbol_name(symbol))
             broker_last_price = self._safe_float(item.get("current_price", 0), 0)
             eval_amount = self._safe_float(item.get("eval_amount", 0), 0)
@@ -4074,6 +4317,21 @@ class DomesticDaytradeEngine:
 
             managed_qty = max(prev_qty, rebuilt_qty)
             managed_avg = rebuilt_avg if rebuilt_avg > 0 else prev_avg
+            adopt_this = adopt_broker_positions
+            if not self._is_us_market(market) and not self._engine_backs_holding(state):
+                # 12-05 order-safety review: LIVE 000660 3 / 005930 13 were
+                # adopted with no order of ours, then stayed managed for good
+                # (prev_qty) with buy1_used set. Only the default lock kept
+                # the stop-loss and the 15:10 close rule from selling them.
+                # A domestic balance the engine has no order evidence for is
+                # managed only where adoption is allowed; elsewhere it is
+                # shown as the user's own (broker_unmanaged_*) and left out
+                # of the exit watch, add-on buys, the seed and the daily loss.
+                if permissions is None and _PAPER_MODE and adopt_broker_positions:
+                    permissions = self._sync_lock_permissions()
+                adopt_this = self._unbacked_adoption_allowed(symbol, market, adopt_broker_positions, permissions)
+                if not adopt_this:
+                    managed_qty = 0
             # Right after our own exit fill the balance can still list the sold
             # shares (holding-update lag, then a 120 s cache). Re-adopting them
             # made the exit watch re-send sells for shares that no longer
@@ -4097,15 +4355,29 @@ class DomesticDaytradeEngine:
                     state["avg_price"] = round(authoritative_avg, 4)
                 state["broker_unmanaged_position"] = False
                 state["broker_unmanaged_qty"] = 0
+                state.pop("broker_unmanaged_alerted", None)
                 if qty > 0:
                     state["buy1_used"] = True
-            elif adopt_broker_positions:
+            elif adopt_this:
                 state["position_qty"] = qty
                 if broker_avg > 0:
                     state["avg_price"] = round(broker_avg, 4)
                 state["broker_unmanaged_position"] = False
                 state["broker_unmanaged_qty"] = 0
+                state.pop("broker_unmanaged_alerted", None)
             else:
+                if prev_qty > 0:
+                    # Managed until now without engine evidence (see above):
+                    # the engine holds nothing of it, so no BUY stage is used.
+                    state["buy1_used"] = False
+                    state["buy2_used"] = False
+                if not self._is_us_market(market) and qty > 0 and (prev_qty > 0 or was_marked_qty != qty):
+                    # One owner alert per marking (cleared with the mark):
+                    # an engine lot read as the user's own (lost ledger,
+                    # remainder after a sell) would no longer be stopped out.
+                    alert = not state.get("broker_unmanaged_alerted")
+                    state["broker_unmanaged_alerted"] = True
+                    marked.append((symbol, market, prev_qty, qty, alert, state.get("flat_after_exit_at")))
                 state["position_qty"] = 0
                 state["avg_price"] = 0.0
                 state["broker_unmanaged_position"] = qty > 0
@@ -4132,6 +4404,27 @@ class DomesticDaytradeEngine:
                 state["updated_at"] = self._timestamp()
                 state_map[key] = state
                 changed = True
+            elif not self._is_us_market(local_market) and (
+                    state.get("broker_unmanaged_position") or self._safe_int(state.get("broker_unmanaged_qty", 0), 0) > 0):
+                # The user's own shares are gone from the balance: the
+                # unmanaged mark (which holds back new buys) goes with them,
+                # once successful reads have left the symbol out for
+                # _FLAT_HISTORY_LAG_SEC in a row (12-05 review C3: one read
+                # can miss a holding, and the mark is what refuses a buy).
+                unmanaged_absent_since = str(state.get("broker_unmanaged_absent_since", "") or "")
+                if not unmanaged_absent_since:
+                    state["broker_unmanaged_absent_since"] = now_at
+                    changed = True
+                elif unmanaged_absent_since <= absent_long_before:
+                    state["broker_unmanaged_position"] = False
+                    state["broker_unmanaged_qty"] = 0
+                    state.pop("broker_unmanaged_absent_since", None)
+                    state.pop("broker_unmanaged_alerted", None)
+                    state["updated_at"] = self._timestamp()
+                    changed = True
+            elif "broker_unmanaged_absent_since" in state:
+                state.pop("broker_unmanaged_absent_since", None)
+                changed = True
             # Without a sell row the zeroed lot stayed open in the order
             # history (PAPER 114800, EMBJ, QNT, AMD, BW, ASPN). It is closed
             # once successful reads have left the symbol out for
@@ -4139,8 +4432,15 @@ class DomesticDaytradeEngine:
             # continuation query, a fill not shown yet), and a closed history
             # would leave that holding unmanaged with adoption off. A buy
             # still waiting for its fill is left to its own confirmation.
-            open_lot = not state.get("pending_buy_order_no") and \
-                self._safe_int(self._state_order_open_position(state).get("qty", 0), 0) > 0
+            # Domestic lots are counted as engine evidence (12-05 review R2):
+            # an unconfirmed sell or a buy whose answer was lost keeps the
+            # lot open until this closes it, so neither backs a later buy of
+            # the user's.
+            if self._is_us_market(local_market):
+                lot_qty = self._safe_int(self._state_order_open_position(state).get("qty", 0), 0)
+            else:
+                lot_qty = self._engine_backed_qty(state)
+            open_lot = not state.get("pending_buy_order_no") and lot_qty > 0
             absent_since = str(state.get("broker_absent_since", "") or "")
             if not open_lot:
                 if "broker_absent_since" in state:
@@ -4155,19 +4455,92 @@ class DomesticDaytradeEngine:
                 state.pop("broker_absent_since", None)
                 changed = True
 
-        if changed:
-            self._save_broker_sync(before_map, state_map)
+        skipped = set()
+        if changed and self._save_broker_sync(before_map, state_map, skipped=skipped) is False:
+            return  # nothing was stored; the next sync marks and logs anew
+        for symbol, market, prev_qty, qty, alert, flat_after_exit_at in marked:
+            if self._state_key(symbol, market) in skipped:
+                continue  # not stored: another writer moved the row on; the next sync judges it anew
+            self._log_unmanaged_mark(symbol, market, prev_qty, qty, alert, flat_after_exit_at)
 
-    def _save_broker_sync(self, before_map, after_map):
+    def _unread_ledger_alert_key(self):
+        try:
+            return self._state_path()
+        except Exception:
+            return ""
+
+    def _alert_unread_ledger_once(self):
+        """One owner alert while the balance sync keeps finding the ledger
+        unreadable (12-06 re-review): meanwhile the exit watch, which lists
+        positions from the ledger, sees none of the engine's holdings. Not
+        repeated until a sync reads the ledger again. Best effort."""
+        key = self._unread_ledger_alert_key()
+        with self._global_lock("unread_ledger_alert"):
+            if key in _UNREAD_LEDGER_ALERTS:
+                return False
+            _UNREAD_LEDGER_ALERTS[key] = self._timestamp()
+        self._notify_owner(
+            "단타 장부(live_state.json)를 읽지 못해 잔고 동기화를 건너뛰고 있습니다. 장부를 읽을 수 있을 때까지 청산 감시는 "
+            "엔진 보유를 보지 못해 자동 손절·장마감 정리가 동작하지 않습니다. 장부 파일을 확인해 주세요.", market="KS")
+        return True
+
+    def _log_unmanaged_mark(self, symbol, market, prev_qty, qty, alert, flat_after_exit_at=0):
+        """Warn about a domestic balance newly shown as the user's own (no
+        engine evidence): every new mark is logged, and the owner is alerted
+        once per mark. An engine lot read this way (a lost ledger, a remainder
+        after a sell) would no longer be stopped out, so it must be seen.
+        Display only: the state is already stored, nothing is ordered."""
+        if prev_qty > 0:
+            message = (f"{symbol} 엔진 주문 근거가 없는 보유 {prev_qty:,}주를 단타 관리에서 제외했습니다 "
+                       f"(개인 보유 {qty:,}주로 표시 · 자동 손절·장마감 정리·추가 매수·단타 시드 제외)")
+        else:
+            message = (f"{symbol} 엔진 주문 근거가 없는 잔고 {qty:,}주를 개인 보유로 표시했습니다 "
+                       "(자동 손절·장마감 정리·추가 매수·단타 시드 제외 · 이 종목 신규 매수 안 함)")
+        recent_exit = _clock.time() - self._safe_float(flat_after_exit_at, 0) < 3600
+        if recent_exit:
+            message += " · 직전 엔진 매도 뒤 잔고에 남은 수량이면 증권사 주문 내역에서 체결을 확인하세요"
+        try:
+            self._append_runtime_log("warning", message, symbol=symbol, market=market, dedup_sec=3600,
+                                     meta={"symbol": symbol, "prev_position_qty": prev_qty, "broker_qty": qty,
+                                           "broker_unmanaged": True})
+        except Exception:
+            pass
+        if alert:
+            self._notify_owner(
+                f"{symbol} 엔진 주문 근거가 없는 보유 {qty:,}주를 개인 보유로 분류했습니다. 자동 손절·장마감 정리 대상이 아닙니다. "
+                "엔진이 산 주식이라면 국내 단타 화면과 증권사 주문 내역을 확인해 주세요.", market=market)
+
+    def _sync_lock_permissions(self):
+        """The order policy for the balance sync: None when none is wired,
+        False when the read failed (treated as locked: never adopt)."""
+        policy = getattr(self.struct, "order_policy", None)
+        if policy is None:
+            return None
+        try:
+            return policy.read() or {}
+        except Exception:
+            return False
+
+    def _save_broker_sync(self, before_map, after_map, skipped=None):
         """Store what the balance sync changed onto the state read again under
         the state lock, field by field (12-05 re-review). The sync computes on
         a map read without the lock; saving that map whole could undo a
         pending order, cancel bookkeeping or a fill stored meanwhile. A symbol
         another writer created or removed meanwhile is left to that writer;
-        the next sync, seconds later, reads it again."""
+        the next sync, seconds later, reads it again. So is a new mark of the
+        user's own shares on a row that has engine evidence by now (12-06
+        re-review: an engine buy of 10 stored between the sync's read and
+        this save was zeroed and marked as the user's own, with an owner
+        alert). `skipped` (a set) receives the keys whose sync view was not
+        stored, so the caller logs no mark for them."""
         absent = self._US_ABSENT
         with self._global_lock("state_io"):
-            current = self._load_state_map() or {}
+            current = self._load_state_map()
+            if _state_unread(current):
+                # Saving onto an unreadable ledger would replace it with the
+                # symbols of this one balance read; the next sync retries.
+                return False
+            current = current or {}
             dirty = False
             for key, after in after_map.items():
                 if not isinstance(after, dict):
@@ -4177,9 +4550,17 @@ class DomesticDaytradeEngine:
                     if key not in current:
                         current[key] = after  # adopted by this sync
                         dirty = True
+                    elif skipped is not None:
+                        skipped.add(key)
                     continue
                 live = current.get(key)
                 if before == after or not isinstance(live, dict):
+                    continue
+                if self._new_unmanaged_mark(before, after) and self._engine_backs_holding(live) \
+                        and not self._engine_backs_holding(before):
+                    # Evidence the sync did not see (it read `before`).
+                    if skipped is not None:
+                        skipped.add(key)
                     continue
                 for name in set(before) | set(after):
                     if name not in after:
@@ -4191,6 +4572,20 @@ class DomesticDaytradeEngine:
                         dirty = True
             if dirty:
                 self._save_state_map(current)
+            return True
+
+    def _new_unmanaged_mark(self, before, after):
+        """Whether the balance sync newly marks a domestic row as the user's
+        own (or changes the marked quantity): the change that zeroes the
+        managed position and drops it from the exit watch."""
+        if self._is_us_market((after or {}).get("market", (before or {}).get("market", "KS"))):
+            return False
+        if not (after or {}).get("broker_unmanaged_position"):
+            return False
+        before = before or {}
+        return (not before.get("broker_unmanaged_position")
+                or self._safe_int(before.get("broker_unmanaged_qty", 0), 0)
+                != self._safe_int(after.get("broker_unmanaged_qty", 0), 0))
 
     def _store_state(self, state):
         with self._global_lock("state_io"):
@@ -4224,7 +4619,7 @@ class DomesticDaytradeEngine:
             return True
         key = self._state_key(state.get("symbol", ""), state.get("market", "US"))
         with self._global_lock("state_io"):
-            state_map = self._load_state_map() or {}
+            state_map = self._state_map_for_update()
             live = state_map.get(key)
             if isinstance(live, dict):
                 if self._us_order_marks(live) != marks:
@@ -4533,24 +4928,221 @@ class DomesticDaytradeEngine:
 
     _FINAL_ORDER_STATUSES = ("FILLED", "CANCELLED")
 
-    def _order_row_filled_qty(self, order):
+    # A domestic buy that may have reached KIS without an answer we could
+    # book (transport error after the POST, or an error after acceptance).
+    # Never re-sent; the rebuild counts it as nothing, the engine evidence as
+    # its whole quantity (12-05 order-safety review C2).
+    _SENT_UNKNOWN = "SENT_UNKNOWN"
+
+    def _order_row_filled_qty(self, order, confirmed_sells_only=False):
         """Shares an order row moved, leaning towards holding less.
 
         An unconfirmed row never adds holdings: an unconfirmed buy counts
         nothing (AVEX/HUBS expired unfilled), an unconfirmed sell its whole
-        quantity as before (ASPN's expired SELL_FULL)."""
+        quantity as before (ASPN's expired SELL_FULL).
+
+        confirmed_sells_only (engine evidence, _engine_backed_qty: whether our
+        own orders may still hold shares) leans the other way: a sell counts
+        only what the broker reported filled, including SELL_MANUAL_NOW rows
+        (status "", never fill-checked: 12-05 review R1), and a SENT_UNKNOWN
+        buy counts its whole quantity."""
         status = str(order.get("status", "") or "").upper()
         requested = self._safe_int(order.get("qty", 0), 0)
         filled = self._safe_int(order.get("filled_qty", 0), 0)
+        is_sell = str(order.get("action", "") or "").upper().startswith("SELL")
+        if confirmed_sells_only:
+            if is_sell and status not in self._FINAL_ORDER_STATUSES:
+                return filled
+            if not is_sell and status == self._SENT_UNKNOWN:
+                return requested
         if status == "":
             return requested  # rows from before order status was recorded
-        if str(order.get("action", "") or "").upper().startswith("SELL") and status not in self._FINAL_ORDER_STATUSES:
+        if is_sell and status not in self._FINAL_ORDER_STATUSES:
             return requested
         if filled > 0:
             return filled
         return requested if status == "FILLED" else 0
 
-    def _state_order_open_position(self, state):
+    # _append_order keeps the last this many rows of a symbol.
+    _ORDER_ROWS_KEPT = 20
+
+    def _order_history_maybe_truncated(self, state):
+        """Whether the rows of the current position may have been cut off.
+
+        _append_order keeps 20 rows. A full list proves the whole current
+        position only when a row from before position_flat_at is still in
+        it (rows are dropped oldest first)."""
+        orders = list((state or {}).get("orders", []) or [])
+        if len(orders) < self._ORDER_ROWS_KEPT:
+            return False
+        flat_at = str((state or {}).get("position_flat_at", "") or "")
+        return not (flat_at and str((orders[0] or {}).get("timestamp", "") or "") < flat_at)
+
+    def _engine_backed_qty(self, state):
+        """Shares the day-trade engine's own orders may still hold.
+
+        The order history rebuild, except that a sell counts only what the
+        broker confirmed: a stop-loss resting at the lower limit, a KS
+        pending sell the session reset cleared (LIVE runs no reconciliation),
+        or a manual sell nobody fill-checked proves nothing sold; and a buy
+        that may have reached KIS without an answer (SENT_UNKNOWN) may hold
+        its whole quantity. Leaning towards our own holding here keeps such
+        shares under the exit watch. The balance sync closes the lot once
+        successful reads have left the symbol out for _FLAT_HISTORY_LAG_SEC
+        (position_flat_at), so neither backs a later buy of the user's."""
+        rebuilt = self._safe_int(self._state_order_open_position(state).get("qty", 0), 0)
+        confirmed = self._safe_int(self._state_order_open_position(state, confirmed_sells_only=True).get("qty", 0), 0)
+        return max(rebuilt, confirmed)
+
+    def _engine_backs_holding(self, state):
+        """Whether a broker balance of this symbol may be the engine's own.
+
+        Engine evidence: an order still waiting for its fill, shares our own
+        filled orders still hold (_engine_backed_qty), or a history that may
+        have lost its opening rows (unknown: keep the status quo). A balance
+        without any of these was bought outside the engine (12-05 order-safety
+        review: LIVE 000660 3 / 005930 13, adopted with no order of ours)."""
+        state = state or {}
+        if state.get("pending_buy_order_no") or state.get("pending_sell_order_no"):
+            return True
+        if self._engine_backed_qty(state) > 0:
+            return True
+        return self._order_history_maybe_truncated(state)
+
+    def _unbacked_adoption_allowed(self, symbol, market, adopt_setting, permissions):
+        """Whether a domestic balance with no engine evidence may be managed.
+
+        LIVE: never. The account also holds the user's own shares, and a
+        managed balance is sold by the stop-loss and the 15:10 close rule,
+        counted as used seed and in the daily loss. Unlocking a symbol must
+        not turn the shares already there into day-trade shares.
+        PAPER: the setting, for unlocked symbols only. The mock account holds
+        the engine's lots; adoption recovers those the mock gateway did not
+        confirm (10-14 233740 grace tests). permissions is the order policy
+        (None: no policy known, False: the read failed, treated as locked)."""
+        if self._is_us_market(market):
+            return bool(adopt_setting)
+        if not _PAPER_MODE or not adopt_setting:
+            return False
+        if permissions is None:
+            return True
+        if permissions is False:
+            return False
+        return (permissions.get("symbols", {}) or {}).get(str(symbol).strip().upper(), False) is False
+
+    def _adopt_setting(self):
+        return str(self._config("daytrade_adopt_broker_positions", "true") or "true").lower() == "true"
+
+    _PERMISSIONS_UNREAD = object()
+
+    def _unbacked_ledger_holding(self, state, permissions=_PERMISSIONS_UNREAD):
+        """Managed shares (position_qty) of a domestic ledger row that the
+        engine has no order evidence for and that adoption does not allow
+        (LIVE: always), judged from the ledger alone.
+
+        The balance sync demotes such a row on its next successful read. Until
+        then (a failed or skipped read keeps the position_qty an earlier
+        adoption left) the exit watch, the deleverage and the order path skip
+        it: a lock released before that read must not let the stop-loss or
+        the close rule sell the user's shares (12-05 order-safety review C1).
+        0 for engine positions, US rows and adoptable PAPER rows."""
+        state = state or {}
+        market = state.get("market", "KS")
+        qty = self._safe_int(state.get("position_qty", 0), 0)
+        if qty <= 0 or self._is_us_market(market) or self._engine_backs_holding(state):
+            return 0
+        adopt = self._adopt_setting()
+        if permissions is self._PERMISSIONS_UNREAD:
+            permissions = self._sync_lock_permissions() if (_PAPER_MODE and adopt) else None
+        if self._unbacked_adoption_allowed(state.get("symbol", ""), market, adopt, permissions):
+            return 0
+        return qty
+
+    def lock_release_notice(self, symbol):
+        """What unlocking a domestic symbol does to its day-trade ledger rows.
+
+        Read-only (state file only, no broker call). requires_ack is set
+        when unlocking would put shares the engine has no order evidence for
+        under the exit watch: PAPER adoption, a ledger quantity above the
+        engine's own (the user's shares mixed in), or a history that cannot
+        tell. ack changes with that quantity, so a stale confirmation fails.
+
+        blocked is set while a row still carries managed shares the next
+        balance sync will show as the user's own (LIVE adoption leftovers
+        before that sync): the unlock waits for the sync (12-05 review C1).
+        RuntimeError when the ledger could not be read (never "empty")."""
+        symbol = str(symbol or "").strip().upper()
+        result = {"symbol": symbol, "notices": [], "requires_ack": False, "ack": "",
+                  "blocked": False, "blocked_reason": "",
+                  "managed_qty": 0, "unmanaged_qty": 0, "engine_qty": 0, "exposed_qty": 0}
+        if not symbol or not re.fullmatch(r"[0-9][0-9A-Z]{5}", symbol):
+            return result  # domestic codes only; US symbols keep their own lane
+        state_map = self._load_state_map()
+        if _state_unread(state_map):
+            raise RuntimeError("단타 장부를 읽지 못했습니다.")
+        state_map = state_map or {}
+        adopt_setting = self._adopt_setting()
+        # The symbol as it will be after unlocking.
+        permissions_after = {"symbols": {symbol: False}}
+        exposed = 0
+        for key, state in state_map.items():
+            if not isinstance(state, dict) or self._is_us_market(state.get("market", "KS")):
+                continue
+            if str(state.get("symbol", "") or "").strip().upper() != symbol:
+                continue
+            managed = max(0, self._safe_int(state.get("position_qty", 0), 0))
+            unmanaged = max(0, self._safe_int(state.get("broker_unmanaged_qty", 0), 0)) \
+                if state.get("broker_unmanaged_position") else 0
+            engine_qty = self._engine_backed_qty(state)
+            backed = self._engine_backs_holding(state)
+            adopt_after = self._unbacked_adoption_allowed(symbol, state.get("market", "KS"), adopt_setting, permissions_after)
+            result["managed_qty"] += managed
+            result["unmanaged_qty"] += unmanaged
+            result["engine_qty"] += engine_qty
+            if not backed:
+                # The next balance sync decides with the same predicate.
+                own = managed + unmanaged
+                if own <= 0:
+                    continue
+                if adopt_after:
+                    exposed += own
+                    result["notices"].append(
+                        f"엔진 주문 근거가 없는 보유 {own:,}주가 단타 장부에 편입되어 있거나 편입됩니다. "
+                        "잠금을 풀면 이 수량이 자동 손절·장마감 정리로 매도되고 단타 시드로 계산될 수 있습니다.")
+                elif managed > 0:
+                    # Still managed from an earlier adoption: the exit watch
+                    # skips it already, but the ledger must say so first.
+                    result["blocked"] = True
+                    result["blocked_reason"] = (
+                        f"단타 장부에 엔진 주문 근거 없이 관리 수량 {managed:,}주가 아직 남아 있습니다. "
+                        "다음 잔고 동기화에서 개인 보유로 분류된 뒤에 잠금을 해제할 수 있습니다. "
+                        "국내 단타 화면에서 새로고침해 잔고를 다시 읽은 뒤 다시 시도하세요.")
+                    result["notices"].append(result["blocked_reason"])
+                else:
+                    result["notices"].append(
+                        f"단타 장부에 엔진 주문 근거 없이 잡힌 기존 보유 {own:,}주는 개인 보유로 분류되어 자동매매 대상이 아닙니다. "
+                        "잠금을 풀어도 이 수량은 자동 손절·장마감 정리·추가 매수·단타 시드 계산에 쓰이지 않고, "
+                        "이 보유가 있는 동안 이 종목은 신규 매수하지 않습니다.")
+                continue
+            if self._order_history_maybe_truncated(state) and managed > 0:
+                exposed += managed
+                result["notices"].append(
+                    f"주문 이력이 길어 엔진이 산 수량을 확인하지 못했습니다. 잠금을 풀면 장부 수량 {managed:,}주 전체가 "
+                    "자동 손절·장마감 정리 대상이 됩니다. 이 중 개인 보유가 있다면 잠금을 유지하세요.")
+                continue
+            extra = managed - engine_qty
+            if extra > 0:
+                exposed += extra
+                result["notices"].append(
+                    f"장부 수량 {managed:,}주 중 엔진 주문 근거는 {engine_qty:,}주입니다. 잠금을 풀면 나머지 {extra:,}주"
+                    "(개인 보유일 수 있음)도 함께 자동 손절·장마감 정리로 매도될 수 있습니다.")
+        result["exposed_qty"] = exposed
+        if exposed > 0:
+            result["requires_ack"] = True
+            result["ack"] = f"holdings-v1:{symbol}:{exposed}"
+        return result
+
+    def _state_order_open_position(self, state, confirmed_sells_only=False):
         """Shares the order history still holds open, and their average price.
 
         Only filled quantities count, and nothing before position_flat_at
@@ -4561,7 +5153,8 @@ class DomesticDaytradeEngine:
         switched off the re-adoption grace, and it adopts any balance as a
         managed position even with daytrade_adopt_broker_positions=false.
         AVEX/HUBS expired unfilled and still counted 44 and 2 shares.
-        The buy still waiting for its fill counts in full, as before."""
+        The buy still waiting for its fill counts in full, as before.
+        confirmed_sells_only: see _order_row_filled_qty."""
         state = state or {}
         orders = list(state.get("orders", []) or [])
         flat_at = str(state.get("position_flat_at", "") or "")
@@ -4579,7 +5172,7 @@ class DomesticDaytradeEngine:
             elif flat_at and str(order.get("timestamp", "") or "") < flat_at:
                 continue
             else:
-                qty = self._order_row_filled_qty(order)
+                qty = self._order_row_filled_qty(order, confirmed_sells_only=confirmed_sells_only)
             if qty <= 0 or price <= 0:
                 continue
             if action.startswith("BUY"):
@@ -5402,6 +5995,12 @@ class DomesticDaytradeEngine:
                     continue
                 if permissions is not None and permissions.get('symbols', {}).get(str(symbol).strip().upper(), not _PAPER_MODE) is not False:
                     continue
+                if not self._is_us_market(market) and (
+                        position.get("broker_unmanaged_position") or position.get("auto_managed") is False):
+                    # The user's own shares (no engine evidence): neither used
+                    # seed nor a day-trade slot, nor an add-on buy candidate.
+                    # Seed stays capped by the broker's orderable cash.
+                    continue
             if market_filter is not None and str(market).upper() != str(market_filter).upper():
                 continue
             avg_price = self._safe_float(position.get("avg_price", 0), 0)
@@ -6082,6 +6681,42 @@ class DomesticDaytradeEngine:
         return {"executed": False, "submitted": False, "action": "STALE_SIGNAL", "status": status,
                 "order_value": 0, "message": reason}
 
+    def _personal_holding_buy_issue(self, symbol, market, state, latest_state):
+        """Why a domestic buy must not go out because the account holds shares
+        of the symbol the engine did not buy ("" = none).
+
+        A buy of ours would make them part of the managed balance (the broker
+        sums one holding per symbol), and the exit watch would then sell them
+        too. Judged from the ledger's mark and, at order time, from the
+        balance (cached, 120 s) against the ledger's engine evidence: a KS
+        session reset or a sync not yet run must not let the buy through
+        (12-05 review C3). An unreadable balance refuses this buy only."""
+        rows = [row for row in (state, latest_state) if isinstance(row, dict)]
+        own_qty = max([self._safe_int(row.get("broker_unmanaged_qty", 0), 0) for row in rows], default=0)
+        if own_qty > 0 or any(row.get("broker_unmanaged_position") for row in rows):
+            return (f"엔진이 사지 않은 보유 {own_qty:,}주가 있는 종목이라 신규 매수하지 않습니다 "
+                    "(매수하면 그 보유분까지 단타 청산 대상이 됩니다).")
+        try:
+            balance = self._fetch_kis_balance_raw() or {}
+        except Exception:
+            balance = {}
+        holdings = balance.get("holdings")
+        if balance.get("holdings_ok", True) is False or not isinstance(holdings, list):
+            return "국내 잔고를 읽지 못해 이 종목의 개인 보유 여부를 확인할 수 없어 신규 매수를 보류합니다."
+        code = str(symbol or "").strip().upper()
+        held = sum(max(0, self._safe_int((item or {}).get("qty", 0), 0)) for item in holdings
+                   if str((item or {}).get("symbol", "") or "").strip().upper() == code)
+        if held <= 0:
+            return ""
+        ledger = latest_state if isinstance(latest_state, dict) else (state or {})
+        if self._engine_backs_holding(ledger):
+            return ""
+        if self._unbacked_adoption_allowed(code, market, self._adopt_setting(),
+                                           self._sync_lock_permissions() if _PAPER_MODE else None):
+            return ""  # PAPER: the next sync adopts it as before
+        return (f"엔진 주문 근거가 없는 보유 {held:,}주가 잔고에 있는 종목이라 신규 매수하지 않습니다 "
+                "(매수하면 그 보유분까지 단타 청산 대상이 됩니다).")
+
     def _execute_live_locked(self, symbol, market, seed, name, strategy_id, force,
                              allow_buy, sync_broker, forced_sell_qty, force_reason,
                              current_price_override, precomputed_status):
@@ -6129,6 +6764,16 @@ class DomesticDaytradeEngine:
         price_source = str(signal.get("price_source", "") or "").strip().lower()
         if action != "HOLD" and len(reason_text) < 8:
             evidence_issues.append("구체적인 매매 사유가 없습니다.")
+        if action != "HOLD" and not self._is_us_market(market):
+            # Managed shares the engine has no order evidence for, left by an
+            # earlier adoption until the next successful balance sync: no
+            # stop-loss, close rule, deleverage or add-on buy on them (12-05
+            # review C1; the exit watch already leaves them out).
+            unbacked_qty = self._unbacked_ledger_holding(latest_state if isinstance(latest_state, dict) else state)
+            if unbacked_qty > 0:
+                evidence_issues.append(
+                    f"엔진 주문 근거가 없는 장부 수량 {unbacked_qty:,}주라 자동 주문을 내지 않습니다 "
+                    "(다음 잔고 동기화에서 개인 보유로 분류).")
         if action.startswith("BUY"):
             try:
                 ownership_issue = self.strategy.daytrade_entry_issue(symbol)
@@ -6136,6 +6781,12 @@ class DomesticDaytradeEngine:
                 ownership_issue = '전략별 종목 소유 확인 실패로 신규 매수를 보류합니다.'
             if ownership_issue:
                 evidence_issues.append(ownership_issue)
+            if not self._is_us_market(market) and allow_buy is not False:
+                if any(self._sent_unknown_buy_open(row) for row in (state, latest_state) if isinstance(row, dict)):
+                    evidence_issues.append("이전 매수 주문이 응답 불명이라 잔고에서 결과가 확인될 때까지 이 종목은 다시 매수하지 않습니다.")
+                personal_issue = self._personal_holding_buy_issue(symbol, market, state, latest_state)
+                if personal_issue:
+                    evidence_issues.append(personal_issue)
             if current_price <= 0 or qty <= 0:
                 evidence_issues.append("유효한 현재가 또는 주문수량이 없습니다.")
             if price_source == "kis_quote_stale":
@@ -6648,6 +7299,8 @@ class DomesticDaytradeEngine:
             # 재전송하여 초당 거래건수 제한과 중복 주문을 유발한다.
             state["last_order_failure_at"] = self._timestamp()
             state["last_order_failure_action"] = action
+            sent_unknown = self._record_buy_sent_unknown(state, market, action, qty, current_price, order, e,
+                                                         strategy_id=strategy_id, reason=signal.get("reason", ""))
             rejection = self._order_rejection_kind(error_message)
             if rejection == "symbol" and str(action).startswith("BUY"):
                 state["buy_blocked_date"] = self._now().strftime("%Y-%m-%d")
@@ -6678,6 +7331,13 @@ class DomesticDaytradeEngine:
                 market=market,
             )
             self._append_runtime_log("error", f"{symbol} 주문 실패: {error_message}", symbol=symbol, strategy_id=strategy_id, meta=self._compact_runtime_meta(status, {"failed_action": action, "order_value": order_value}))
+            if sent_unknown:
+                self._append_runtime_log(
+                    "warning",
+                    f"{symbol} {action} 응답 불명: 주문이 KIS에 도달했을 수 있어 다시 보내지 않습니다. 요청 {qty:,}주를 엔진 주문 근거로 "
+                    "남겨 잔고에 나타나면 단타 보유로 관리합니다. 증권사 주문 내역을 확인하세요.",
+                    symbol=symbol, strategy_id=strategy_id, market=market, dedup_sec=0,
+                    meta={"failed_action": action, "qty": qty, "status": self._SENT_UNKNOWN})
             return {
                 "executed": False,
                 "message": error_message,
@@ -6685,6 +7345,53 @@ class DomesticDaytradeEngine:
                 "action": action,
                 "order_value": 0,
             }
+
+    def _record_buy_sent_unknown(self, state, market, action, qty, price, order, error, strategy_id="vrev", reason=""):
+        """Leave an order row for a domestic buy that may have reached KIS
+        but has no answer we could book (12-05 order-safety review C2).
+
+        Without it a lost answer left no engine evidence, and the filled
+        shares were shown as the user's own: no stop-loss on them. Judged
+        from kis_api: exc.order_sent (the POST went out; set in
+        KisApi._request), or `order` returned (KIS accepted it and a later
+        step failed). A KIS rejection is an answer (no order_sent attribute,
+        no order) and leaves nothing. Nothing is re-sent or corrected here:
+        the row counts as nothing in the rebuild and as its whole quantity in
+        _engine_backed_qty, until the balance shows the shares or leaves the
+        symbol out long enough to close the lot."""
+        if self._is_us_market(market) or not str(action or "").upper().startswith("BUY"):
+            return False
+        if (order or {}).get("shadow"):
+            return False
+        if order is None and getattr(error, "order_sent", False) is not True:
+            return False
+        order_no = str((order or {}).get("order_no", "") or "")
+        if order_no and any(self._same_order_no((row or {}).get("order_no"), order_no)
+                            for row in list(state.get("orders", []) or [])):
+            return False  # its row was written before the error
+        self._append_order(state, action, qty, price, order or {}, strategy_id=strategy_id,
+                           reason=reason, status=self._SENT_UNKNOWN)
+        # Not held as pending_buy_* even with an order number (12-06
+        # re-review): the pending gate refuses every order of the symbol,
+        # the stop-loss sell included, until a fill query settles it, and
+        # the only broker call between the order and its row is the fill
+        # query (_resolve_domestic_fill), the one that settles it. As a
+        # SENT_UNKNOWN row it keeps the shares under the exit watch and
+        # blocks no exit (_sent_unknown_buy_open refuses only a buy).
+        return True
+
+    def _sent_unknown_buy_open(self, state):
+        """A SENT_UNKNOWN buy of the current lot with nothing held yet: the
+        balance has neither shown its shares (adoption) nor left the symbol
+        out long enough to close the lot. Another buy could double it."""
+        state = state or {}
+        if self._safe_int(state.get("position_qty", 0), 0) > 0:
+            return False
+        flat_at = str(state.get("position_flat_at", "") or "")
+        return any(str((row or {}).get("status", "") or "").upper() == self._SENT_UNKNOWN
+                   and str((row or {}).get("action", "") or "").upper().startswith("BUY")
+                   and not (flat_at and str((row or {}).get("timestamp", "") or "") < flat_at)
+                   for row in list(state.get("orders", []) or []))
 
     def execute_exit_watch(self, requested_seed=0, market="ALL"):
         def _disabled_result(message):
@@ -6748,7 +7455,7 @@ class DomesticDaytradeEngine:
 
     def cancel_pending_auto_sells(self, market="ALL", reason=""):
         market_label = str(market or "ALL").upper()
-        state_map = self._load_state_map() or {}
+        state_map = self._state_map_for_update()
         changed = False
         cancelled_orders = []
         cleared_symbols = []
@@ -6843,6 +7550,37 @@ class DomesticDaytradeEngine:
                 except Exception:
                     pass
 
+    def _without_unbacked_ledger_holdings(self, positions):
+        """The exit watch's KS rows minus those whose managed shares have no
+        engine evidence (_unbacked_ledger_holding), judged from the ledger
+        alone: with the balance read failing (holdings_ok=False keeps the
+        ledger) an unlocked LIVE adoption leftover was stop-lossed (12-05
+        review C1). They also leave the gross exposure and the deleverage
+        candidates. Engine positions are never dropped here."""
+        if not positions:
+            return positions
+        ledger = self._load_state_map() or {}
+        # Read once per pass; only PAPER adoption depends on it.
+        permissions = self._sync_lock_permissions() if (_PAPER_MODE and self._adopt_setting()) else None
+        kept = []
+        for item in positions:
+            symbol = item.get("symbol", "")
+            market = item.get("market", "KS")
+            state = ledger.get(self._state_key(symbol, market))
+            own_qty = self._unbacked_ledger_holding(state, permissions=permissions) if isinstance(state, dict) else 0
+            if own_qty > 0:
+                try:
+                    self._append_runtime_log(
+                        "warning",
+                        f"{symbol} 엔진 주문 근거가 없는 장부 수량 {own_qty:,}주는 자동청산 감시에서 제외합니다 "
+                        "(다음 잔고 동기화에서 개인 보유로 분류)",
+                        symbol=symbol, market=market, dedup_sec=3600)
+                except Exception:
+                    pass
+                continue
+            kept.append(item)
+        return kept
+
     def kr_execute_exit_watch(self, requested_seed=0):
         """활성 포지션에 대해 자동청산 감시 실행 (신규 매수 없음)"""
         if self._hard_locked():
@@ -6866,6 +7604,7 @@ class DomesticDaytradeEngine:
         with self._global_lock("exit_cycle"):
             self._sync_unwatched_domestic_pending()
             positions = [p for p in self.active_positions(use_live_price=False, market_filter="KS") if self.analysis_allowed(p.get('symbol', ''))]
+            positions = self._without_unbacked_ledger_holdings(positions)
             results = []
             executed_count = 0
             watched_count = 0
@@ -10170,8 +10909,14 @@ class DomesticDaytradeEngine:
             recent_errors = list(state.get("recent_errors", []) or [])
             carried_overnight = position_qty > 0
             carried_orders = self._session_carry_pending(state, market)
+            # The user's own shares are still there after the date change; the
+            # mark is what refuses a buy of the symbol (12-05 review C3). Only
+            # the balance sync clears it (continuous absence).
+            unmanaged_mark = {key: state[key] for key in ("broker_unmanaged_position", "broker_unmanaged_qty")
+                              if key in state}
             state.update(self._default_state(symbol, market, seed, name=name or state.get("name", ""), strategy_id=strategy_id))
             state.update(carried_orders)
+            state.update(unmanaged_mark)
             state["position_qty"] = position_qty
             state["avg_price"] = avg_price
             state["realized_profit"] = realized_profit

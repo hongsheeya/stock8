@@ -239,8 +239,12 @@ class ExitWatchAtTheBoundaryTests(unittest.TestCase):
 
     def _run(self, index, etf_price=4_940.0, paper=False):
         with patch.object(daytrade_engine, "_PAPER_MODE", paper):
+            # The engine's own 09:31:15 fill: LIVE watches only positions with
+            # engine order evidence (12-05 order-safety review).
+            bought = [{"timestamp": f"{DAY} 09:31:15", "action": "BUY1", "qty": 82, "price": ETF_AVG,
+                       "status": "FILLED", "filled_qty": 82, "filled_price": ETF_AVG, "order_no": "0000012345"}]
             engine, _saved, _broker, decisions = _watch_engine(
-                [_state("233740", ETF_AVG, qty=82, strategy_id=STRATEGY, session_date=DAY)],
+                [_state("233740", ETF_AVG, qty=82, strategy_id=STRATEGY, session_date=DAY, orders=bought)],
                 {"233740": etf_price}, now=LIVE_CHECK_AT)
             engine.struct.live_data_scope = "scope"
             if not paper:

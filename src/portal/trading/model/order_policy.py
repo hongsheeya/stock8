@@ -131,7 +131,27 @@ class Policy:
                 'dispatcher_failed': bool(registry.get('error')),
                 'warning_version': WARNING_VERSION, 'mode': 'LIVE' if self.live else 'PAPER'}
 
-    def update(self, lane=None, enabled=None, symbol=None, locked=None, confirmation=''):
+    def holding_notice(self, symbol):
+        """What unlocking a symbol does to the day-trade ledger's holdings of
+        it (DomesticDaytradeEngine.lock_release_notice; domestic codes only).
+        ValueError: a bad symbol code. RuntimeError: the ledger could not be
+        read; the caller must not unlock."""
+        symbol = symbol_key(symbol)
+        empty = {'symbol': symbol, 'notices': [], 'requires_ack': False, 'ack': '', 'blocked': False, 'blocked_reason': ''}
+        if not re.fullmatch(r'[0-9][0-9A-Z]{5}', symbol):
+            return empty
+        try:
+            engine = getattr(self.struct, 'daytrade_engine', None)
+            if engine is None or not hasattr(engine, 'lock_release_notice'):
+                return empty
+            notice = engine.lock_release_notice(symbol)
+        except Exception as exc:
+            raise RuntimeError('단타 장부를 읽지 못했습니다.') from exc
+        if not isinstance(notice, dict):
+            raise RuntimeError('단타 장부 확인 결과가 올바르지 않습니다.')
+        return notice
+
+    def update(self, lane=None, enabled=None, symbol=None, locked=None, confirmation='', holding_ack=''):
         if lane in ('daytrade_ks', 'daytrade_us') and not self.daytrade_allowed():
             raise ValueError('단타는 관리자 전용 기능입니다.')
         # Serialize read-modify-write; an error must never appear as successful ON.
@@ -152,6 +172,23 @@ class Policy:
                     raise ValueError('잘못된 종목 잠금 설정입니다.')
                 if not locked and confirmation != WARNING_VERSION:
                     raise ValueError('종목 잠금 해제 위험 안내를 확인하세요.')
+                if not locked:
+                    # Shares the engine has no order evidence for would come
+                    # under the day-trade exits (12-05 order-safety review).
+                    try:
+                        notice = self.holding_notice(symbol)
+                    except ValueError:
+                        raise  # a bad symbol code, as before
+                    except Exception:
+                        raise ValueError('단타 장부의 보유 수량을 확인하지 못해 잠금 해제를 보류합니다. 잠시 뒤 다시 시도하세요.')
+                    if notice.get('blocked'):
+                        # Managed shares without engine evidence left from an
+                        # earlier adoption: unlock after the balance sync.
+                        raise ValueError(str(notice.get('blocked_reason') or '') or
+                                         '단타 장부 정리 전이라 잠금 해제를 보류합니다. 잔고를 다시 읽은 뒤 다시 시도하세요.')
+                    if notice.get('requires_ack') and holding_ack != notice.get('ack'):
+                        raise ValueError(' '.join(notice.get('notices') or []) +
+                                         ' 보유 수량 안내를 확인한 뒤 다시 잠금을 해제하세요.')
                 state['symbols'][symbol_key(symbol)] = locked
             db = self.struct.db('trading_config')
             key = self._key()

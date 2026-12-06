@@ -59,6 +59,11 @@ div(*ngIf="pending", class="policy-overlay")
     section(class="policy-dialog", role="alertdialog", aria-modal="true", aria-labelledby="policy-warning-title")
         h2(id="policy-warning-title") {{state?.mode === 'PAPER' ? '모의투자 자동매매 확인' : '실투자 자동매매 위험 확인'}}
         p(*ngIf="pending.symbol") 대상 종목: {{symbolName(pending.symbol)}} · {{pending.symbol}}
+        div(*ngIf="pending.symbol && pending.locked === false", role="alert")
+            p(*ngIf="noticeLoading") 단타 장부의 보유 수량을 확인하는 중입니다…
+            p(*ngIf="noticeError") {{noticeError}}
+            p(*ngFor="let line of (notice?.notices || [])")
+                strong {{line}}
         p(*ngIf="state?.mode === 'PAPER'") KIS 모의투자 서버로 주문합니다. 실계좌에는 주문하지 않으며 모의 체결이 실거래 성능을 보장하지 않습니다.
         p(*ngIf="state?.mode !== 'PAPER'") 실제 자금으로 주문되며 원금 손실이 발생할 수 있습니다. 수익을 보장하지 않습니다.
         p(*ngIf="state?.mode !== 'PAPER'", class="investment-risk") 투자 판단과 그에 따른 손실은 투자자 본인에게 귀속됩니다. 감당 가능한 범위에서 신중하게 이용해 주세요.
@@ -76,4 +81,4 @@ div(*ngIf="pending", class="policy-overlay")
             span 위 내용을 확인했고, 선택한 전략 또는 종목의 자동매매를 허용합니다.
         div(class="strategy-grid")
             button((click)="cancel()", [disabled]="busy") 취소
-            button((click)="confirm()", [disabled]="!acknowledged || busy") 확인하고 적용
+            button((click)="confirm()", [disabled]="!acknowledged || busy || noticeBlocking") 확인하고 적용
