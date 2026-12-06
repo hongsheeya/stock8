@@ -18,11 +18,22 @@ _US_MODEL_RANKING_CACHE = {}
 # 12-05 PAPER: the page listed only the day-trade ledger (live_state.json)
 # while the dashboard merged the KIS balance, so SMX 159 sat on the
 # dashboard and the page said "no holdings". Holdings now come from both.
-_US_BROKER_HOLDINGS_CACHE = {}
+# WIZ exec()s this file into a fresh namespace on every request, so a module
+# global starts empty each time: the balance cache, the last confirmed list
+# and their single-flight live in one process-wide dict (like the
+# dashboard's _DASHBOARD_SHARED), keyed per broker account.
+_US_HOLDINGS_SHARED = _sys.__dict__.setdefault("_stock8_us_holdings_view_v1", {})
+_US_BROKER_HOLDINGS_CACHE = _US_HOLDINGS_SHARED.setdefault("broker_holdings", {})
 _US_BROKER_HOLDINGS_TTL_SEC = 60.0
 _US_BROKER_HOLDINGS_TIMEOUT_SEC = 8.0
-_US_LAST_GOOD_POSITIONS = {}
+# A failed read is not retried for 20 s: the balance (3 KIS GETs) shares the
+# KIS limit with domestic exit orders. Cleared on the next success.
+_US_BROKER_HOLDINGS_FAILURES = _US_HOLDINGS_SHARED.setdefault("broker_failures", {})
+_US_BROKER_HOLDINGS_RETRY_SEC = 20.0
+_US_LAST_GOOD_POSITIONS = _US_HOLDINGS_SHARED.setdefault("last_good", {})
 _US_LAST_GOOD_MAX_AGE_SEC = 1800.0
+_US_HOLDINGS_SINGLEFLIGHT_EVENTS = _US_HOLDINGS_SHARED.setdefault("singleflight", {})
+_US_HOLDINGS_SINGLEFLIGHT_LOCK = _US_HOLDINGS_SHARED.setdefault("lock", _threading.Lock())
 _SINGLEFLIGHT_EVENTS = {}
 _SINGLEFLIGHT_LOCK = _threading.Lock()
 _US_LIVE_STATUS_TTL_SEC = 12.0
@@ -87,21 +98,25 @@ def _cache_set(store, key, payload):
     }
 
 
-def _singleflight(key, builder, timeout_sec=60.0):
+def _singleflight(key, builder, timeout_sec=60.0, events=None, lock=None):
+    # Defaults are this request's module globals; pass the shared pair to
+    # make concurrent requests wait for one another.
+    events = _SINGLEFLIGHT_EVENTS if events is None else events
+    lock = _SINGLEFLIGHT_LOCK if lock is None else lock
     leader = False
-    with _SINGLEFLIGHT_LOCK:
-        event = _SINGLEFLIGHT_EVENTS.get(key)
+    with lock:
+        event = events.get(key)
         if event is None:
             event = _threading.Event()
-            _SINGLEFLIGHT_EVENTS[key] = event
+            events[key] = event
             leader = True
     if leader:
         try:
             return builder(), True
         finally:
-            with _SINGLEFLIGHT_LOCK:
+            with lock:
                 event.set()
-                _SINGLEFLIGHT_EVENTS.pop(key, None)
+                events.pop(key, None)
     event.wait(timeout=timeout_sec)
     return None, False
 
@@ -510,6 +525,11 @@ def _us_broker_holdings(engine, allow_fetch=True):
         return _copy.deepcopy(entry.get("rows", [])), "", entry.get("at", "")
     if not allow_fetch:
         return None, "", ""
+    failure = _US_BROKER_HOLDINGS_FAILURES.get(scope)
+    if isinstance(failure, dict) and _time.monotonic() - float(failure.get("ts", 0.0) or 0.0) < _US_BROKER_HOLDINGS_RETRY_SEC:
+        # Answer as a failed read does (unknown, never []), without calling KIS.
+        detail = str(failure.get("error", "") or "")
+        return None, "브로커 잔고 조회 실패(잠시 뒤 재시도)" + (f" · {detail}" if detail else ""), ""
 
     def _fetch():
         broker = engine._broker()
@@ -533,12 +553,16 @@ def _us_broker_holdings(engine, allow_fetch=True):
                 rows.append({**dict(item), "symbol": symbol, "qty": qty})
         stamp = _kst_now().strftime("%H:%M:%S")
         _US_BROKER_HOLDINGS_CACHE[scope] = {"ts": _time.monotonic(), "rows": _copy.deepcopy(rows), "at": stamp}
+        _US_BROKER_HOLDINGS_FAILURES.pop(scope, None)
         return rows
 
     try:
-        rows, is_leader = _singleflight(f"us_broker_holdings:{scope}", _fetch, timeout_sec=_US_BROKER_HOLDINGS_TIMEOUT_SEC + 5)
+        rows, is_leader = _singleflight(f"us_broker_holdings:{scope}", _fetch, timeout_sec=_US_BROKER_HOLDINGS_TIMEOUT_SEC + 5,
+                                        events=_US_HOLDINGS_SINGLEFLIGHT_EVENTS, lock=_US_HOLDINGS_SINGLEFLIGHT_LOCK)
     except Exception as e:
-        return None, f"브로커 잔고 조회 실패 ({str(e)[:80]})", ""
+        detail = str(e)[:80]
+        _US_BROKER_HOLDINGS_FAILURES[scope] = {"ts": _time.monotonic(), "error": detail}
+        return None, f"브로커 잔고 조회 실패 ({detail})", ""
     entry = _US_BROKER_HOLDINGS_CACHE.get(scope) or {}
     if not is_leader:
         if isinstance(entry, dict) and _time.monotonic() - float(entry.get("ts", 0.0) or 0.0) < _US_BROKER_HOLDINGS_TTL_SEC:
