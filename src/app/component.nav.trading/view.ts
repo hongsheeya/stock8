@@ -173,6 +173,11 @@ export class Component implements OnInit, OnDestroy {
             holdings: data.holdings || [],
             daytradePositions: data.daytrade_positions || [],
             daytradePositionSummary: data.daytrade_position_summary || { count: 0, eval_amount_krw: 0, cost_amount_krw: 0, pnl_krw: 0 },
+            // Same holding split as the dashboard (12-05), so a preload never
+            // leaves an older split beside newer day-trade rows.
+            otherHoldings: data.other_holdings || [],
+            otherHoldingsSummary: data.other_holdings_summary || { count: 0, eval_amount_krw: 0, cost_amount_krw: 0, pnl_krw: 0 },
+            holdingBreakdown: data.holding_breakdown || {},
             recentLogs: data.recent_logs || [],
             watchlistInfo: data.watchlist_info || [],
             daytradeRuntime: data.daytrade_runtime || {},

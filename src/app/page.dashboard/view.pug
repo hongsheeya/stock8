@@ -401,7 +401,7 @@ div(class="dx-head")
         span(class="dx-updated") {{lastRefreshKst ? lastRefreshKst.slice(11, 19) : (lastRefresh | date:'HH:mm:ss')}}
 
 //- PAPER Operations Console
-wiz-component-trading-controls(#tradeControls="", [compact]="!legacyMode", [positions]="holdings.concat(daytradePositions, infiniteBuyCycles)")
+wiz-component-trading-controls(#tradeControls="", [compact]="!legacyMode", [positions]="holdings.concat(daytradePositions, otherHoldings, infiniteBuyCycles)")
 section(*ngIf="showAdminControls && legacyMode && isMock", class="dash-ops-console mb-6", [class]="'state-' + (automationState.code || 'off')")
     div(class="dash-ops-main")
         div(class="dash-ops-heading")
@@ -498,7 +498,7 @@ div(*ngIf="!legacyMode", class="dx-kpis")
         div(class="dx-kpi-label") 주식 보유
         div(*ngIf="brokerValuesUnknown && displayStockValue <= 0", class="dx-kpi-value is-muted") 확인 불가
         div(*ngIf="!(brokerValuesUnknown && displayStockValue <= 0)", class="dx-kpi-value") ₩{{formatKRW(displayStockValue)}}
-        div(class="dx-kpi-sub") 단타 {{daytradePositionSummary.count || 0}}종목 · 무한매수 {{infiniteBuySummary.total || 0}}사이클
+        div(class="dx-kpi-sub") 단타 {{daytradePositionSummary.count || 0}}종목{{daytradePositionSummary.verified === false ? '(확인 불가)' : ''}} · 무한매수 {{infiniteBuySummary.total || 0}}사이클{{(otherHoldingsSummary.count || 0) > 0 ? ' · 기타 ' + otherHoldingsSummary.count + '종목' : ''}}
 
 //- Strategy seeds (shown when the server sends editable controls)
 div(*ngIf="!legacyMode && automationControls.length > 0", class="dx-card dx-seeds")
@@ -575,7 +575,9 @@ section(*ngIf="!legacyMode", class="dx-card")
             span {{daytradePositionSummary.count || 0}}종목
             span 평가 ₩{{formatKRW(daytradePositionSummary.eval_amount_krw || 0)}}
             span([class]="profitClass(daytradePositionSummary.pnl_krw || 0)") {{signedKRW(daytradePositionSummary.pnl_krw || 0)}}
-    div(*ngIf="daytradePositions.length === 0", class="dx-empty") 보유 중인 단타 종목이 없습니다.
+    div(*ngIf="daytradePositionSummary.verified === false && daytradePositionSummary.message", class="dx-empty") {{daytradePositionSummary.message}}
+    div(*ngIf="daytradePositions.length === 0", class="dx-empty") {{daytradePositionSummary.verified === false ? '단타 보유 확인 불가' : '보유 중인 단타 종목이 없습니다.'}}
+    div(*ngIf="(daytradePositionSummary.locked_count || 0) > 0", class="dx-muted") 잠긴 종목의 단타 장부 {{daytradePositionSummary.locked_count}}종목은 '기타 보유'에 편입·잠금으로 표시 · 단타 합계 제외
     div(*ngIf="daytradePositions.length > 0", class="dx-table-wrap")
         table(class="dx-table")
             thead
@@ -597,6 +599,52 @@ section(*ngIf="!legacyMode", class="dx-card")
                         small(class="dx-muted") {{p.symbol}}
                     td
                         span(class="dx-strategy") {{strategyLabel(p)}}
+                        div(*ngIf="p.note")
+                            small(class="dx-muted") {{p.note}}
+                    td(class="num") {{p.qty}}
+                    td(class="num") {{formatPositionPrice(p, p.avg_price)}}
+                    td(class="num") {{formatPositionPrice(p, p.current_price)}}
+                    td(class="num") ₩{{formatKRW(p.eval_amount_krw || 0)}}
+                    td(class="num dx-strong", [class]="profitClass(p.pnl_krw || 0)")
+                        div {{signedKRW(p.pnl_krw || 0)}}
+                        small {{(p.pnl_pct || 0) > 0 ? '+' : ''}}{{(p.pnl_pct || 0) | number:'1.2-2'}}%
+
+//- Holdings no strategy counts as a day trade: trend hold, locked ledger rows
+//- (편입·잠금), unclassified or manual shares, infinite-buy shares without a
+//- cycle row (server split 12-05). Lock only here: unlocking stays in the
+//- strategy switch panel with its warning.
+section(*ngIf="!legacyMode && (otherHoldings.length > 0 || holdingBreakdown.message)", class="dx-card")
+    div(class="dx-card-head")
+        h2 기타 보유 (추세보유 · 편입·잠금 · 미분류)
+        div(class="dx-pills")
+            span {{otherHoldingsSummary.count || 0}}종목
+            span 평가 ₩{{formatKRW(otherHoldingsSummary.eval_amount_krw || 0)}}
+            span([class]="profitClass(otherHoldingsSummary.pnl_krw || 0)") {{signedKRW(otherHoldingsSummary.pnl_krw || 0)}}
+            span(*ngIf="holdingBreakdown.verified === false", class="is-warn") 확인 불가
+    div(*ngIf="holdingBreakdown.message", class="dx-empty") {{holdingBreakdown.message}}
+    div(*ngIf="otherHoldings.length > 0", class="dx-table-wrap")
+        table(class="dx-table")
+            thead
+                tr
+                    th 종목
+                    th 분류
+                    th(class="num") 수량
+                    th(class="num") 평균가
+                    th(class="num") 현재가
+                    th(class="num") 평가금액
+                    th(class="num") 손익
+            tbody
+                tr(*ngFor="let p of otherHoldings")
+                    td
+                        div(class="dx-sym")
+                            span(class="dx-market", [class]="marketBadgeClass(p.market)") {{marketLabel(p.market)}}
+                            strong {{p.name || p.symbol}}
+                            button(*ngIf="!isMock && showAdminControls && p.owner === 'unclassified' && tradeControls.state && !tradeControls.locked(p.symbol)", (click)="tradeControls.lock(p.symbol, true)", [disabled]="tradeControls.busy || !tradeControls.state?.configured", class="holding-lock", [attr.aria-label]="p.symbol + ' 자동매매 잠그기'") 🔓
+                        small(class="dx-muted") {{p.symbol}}
+                    td
+                        span(class="dx-strategy") {{p.owner_label}}
+                        div(*ngIf="p.note")
+                            small(class="dx-muted") {{p.note}}
                     td(class="num") {{p.qty}}
                     td(class="num") {{formatPositionPrice(p, p.avg_price)}}
                     td(class="num") {{formatPositionPrice(p, p.current_price)}}

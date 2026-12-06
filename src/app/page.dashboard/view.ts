@@ -87,6 +87,11 @@ export class Component implements OnInit {
     public holdings: any[] = [];
     public daytradePositions: any[] = [];
     public daytradePositionSummary: any = { count: 0, eval_amount_krw: 0, cost_amount_krw: 0, pnl_krw: 0 };
+    // Trend hold, unclassified/manual and cycle-less infinite-buy holdings:
+    // never day trades (server holding split, 12-05).
+    public otherHoldings: any[] = [];
+    public otherHoldingsSummary: any = { count: 0, eval_amount_krw: 0, cost_amount_krw: 0, pnl_krw: 0 };
+    public holdingBreakdown: any = {};
 
     // Trade logs
     public recentLogs: any[] = [];
@@ -572,6 +577,9 @@ export class Component implements OnInit {
                 this.holdings = data.holdings || [];
                 this.daytradePositions = data.daytrade_positions || [];
                 this.daytradePositionSummary = data.daytrade_position_summary || { count: 0, eval_amount_krw: 0, cost_amount_krw: 0, pnl_krw: 0 };
+                this.otherHoldings = data.other_holdings || [];
+                this.otherHoldingsSummary = data.other_holdings_summary || { count: 0, eval_amount_krw: 0, cost_amount_krw: 0, pnl_krw: 0 };
+                this.holdingBreakdown = data.holding_breakdown || {};
                 this.watchlistInfo = data.watchlist_info || [];
                 if (this.setupRequired || this.privacyLocked) {
                     this.tradePreviews = [];
@@ -666,8 +674,11 @@ export class Component implements OnInit {
         const daytradeUnrealized = Number(this.daytradePositionSummary?.pnl_krw) || 0;
         const daytradeEval = Number(this.daytradePositionSummary?.eval_amount_krw) || 0;
         const daytradeCost = Number(this.daytradePositionSummary?.cost_amount_krw) || Math.max(0, daytradeEval - daytradeUnrealized);
-        const liveInvested = round2(Math.max(0, ibInvested) + Math.max(0, daytradeCost));
-        const unrealized = round2(ibUnrealized + daytradeUnrealized);
+        // Holdings outside cycles and day trades, each counted once.
+        const otherUnrealized = Number(this.otherHoldingsSummary?.pnl_krw) || 0;
+        const otherCost = Number(this.otherHoldingsSummary?.cost_amount_krw) || 0;
+        const liveInvested = round2(Math.max(0, ibInvested) + Math.max(0, daytradeCost) + Math.max(0, otherCost));
+        const unrealized = round2(ibUnrealized + daytradeUnrealized + otherUnrealized);
         const realized = Number(previous.realized_profit) || 0;
         const invested = Math.max(Number(previous.total_invested) || 0, liveInvested);
         const totalProfit = round2(realized + unrealized);
@@ -677,6 +688,7 @@ export class Component implements OnInit {
             unrealized_profit: unrealized,
             ib_unrealized_profit: round2(ibUnrealized),
             daytrade_unrealized_profit: round2(daytradeUnrealized),
+            other_unrealized_profit: round2(otherUnrealized),
             total_profit: totalProfit,
             total_invested: invested,
             realized_return: invested > 0 ? round2((realized / invested) * 100) : previous.realized_return,
@@ -845,10 +857,11 @@ export class Component implements OnInit {
     // stock value as 0 while positions are held; total assets then equal cash.
     public get holdingsEvalKrw(): number {
         const daytrade = Number(this.daytradePositionSummary?.eval_amount_krw || 0);
+        const other = Number(this.otherHoldingsSummary?.eval_amount_krw || 0);
         const rate = Number(this.exchangeRate || 0);
         const cycles = rate > 0 ? (this.infiniteBuyCycles || []).reduce((sum: number, c: any) =>
             sum + Number(c.total_qty || 0) * Number(c.current_price || 0), 0) * rate : 0;
-        return daytrade + cycles;
+        return daytrade + other + cycles;
     }
     public get displayStockValue(): number {
         return this.portfolioValue > 0 ? this.portfolioValue : this.holdingsEvalKrw;
@@ -859,7 +872,8 @@ export class Component implements OnInit {
         return this.totalAsset <= 0 && this.buyingPower <= 0 && this.portfolioValue <= 0;
     }
     public get totalAssetPending(): boolean {
-        const held = (this.daytradePositionSummary?.count || 0) > 0 || (this.infiniteBuyCycles || []).length > 0;
+        const held = (this.daytradePositionSummary?.count || 0) > 0 || (this.otherHoldingsSummary?.count || 0) > 0
+            || (this.infiniteBuyCycles || []).length > 0;
         return this.portfolioValue <= 0 && held;
     }
 
@@ -1632,6 +1646,9 @@ export class Component implements OnInit {
             this.holdings = Array.isArray(state.holdings) ? state.holdings : [];
             this.daytradePositions = Array.isArray(state.daytradePositions) ? state.daytradePositions : [];
             this.daytradePositionSummary = state.daytradePositionSummary || this.daytradePositionSummary;
+            this.otherHoldings = Array.isArray(state.otherHoldings) ? state.otherHoldings : [];
+            this.otherHoldingsSummary = state.otherHoldingsSummary || this.otherHoldingsSummary;
+            this.holdingBreakdown = state.holdingBreakdown || {};
             this.recentLogs = Array.isArray(state.recentLogs) ? state.recentLogs : [];
             this.watchlistInfo = Array.isArray(state.watchlistInfo) ? state.watchlistInfo : [];
             this.tradePreviews = Array.isArray(state.tradePreviews) ? state.tradePreviews : [];
@@ -1700,6 +1717,9 @@ export class Component implements OnInit {
                     holdings: this.holdings,
                     daytradePositions: this.daytradePositions,
                     daytradePositionSummary: this.daytradePositionSummary,
+                    otherHoldings: this.otherHoldings,
+                    otherHoldingsSummary: this.otherHoldingsSummary,
+                    holdingBreakdown: this.holdingBreakdown,
                     recentLogs: this.recentLogs,
                     watchlistInfo: this.watchlistInfo,
                     tradePreviews: this.tradePreviews,
