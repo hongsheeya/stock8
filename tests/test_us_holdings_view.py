@@ -8,11 +8,17 @@ The page now merges the KIS balance, shows open orders and never turns a
 failed read into an empty list.
 """
 import datetime
+import sys
+import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 API = Path(__file__).resolve().parents[1] / "src/app/page.daytrade.us/api.py"
+# Process-wide holdings state (WIZ re-executes api.py on every request).
+SHARED_KEY = "_stock8_us_holdings_view_v1"
 
 
 class _Kst:
@@ -26,6 +32,10 @@ def _load_api():
     scope = {"wiz": wiz, "__name__": "page_daytrade_us_api"}
     exec(compile(API.read_text(encoding="utf-8-sig"), str(API), "exec"), scope)
     return scope
+
+
+def _reset_shared():
+    sys.__dict__.pop(SHARED_KEY, None)
 
 
 SMX_STATE = {
@@ -79,6 +89,8 @@ def _engine(state_map, ledger_rows=None, visible=True, file_text="{}", broker=No
 
 class UsHoldingsViewTests(unittest.TestCase):
     def setUp(self):
+        _reset_shared()
+        self.addCleanup(_reset_shared)
         self.api = _load_api()
 
     def view(self, engine, verify_broker=False):
@@ -190,6 +202,144 @@ class UsHoldingsViewTests(unittest.TestCase):
         summary = self.api["_build_us_daily_payload"](target_date="20261204")["summary"]
         self.assertEqual([p["symbol"] for p in summary["remaining_positions"]], ["SMX"])
         self.assertEqual((summary["trade_count"], summary["wins"]), (1, 1))
+
+
+class _BlockingBroker(_Broker):
+    """get_balance() holds until released, like a slow KIS read."""
+
+    def __init__(self, holdings):
+        super().__init__(holdings)
+        self.entered, self.release, self.lock = threading.Event(), threading.Event(), threading.Lock()
+
+    def get_balance(self):
+        with self.lock:
+            self.calls += 1
+        self.entered.set()
+        self.release.wait(5)
+        return {"holdings": list(self.holdings or [])}
+
+
+class UsHoldingsAcrossRequestsTests(unittest.TestCase):
+    """WIZ compiles api.py once but exec()s it into a fresh namespace on every
+    request (season compiler.build), so module globals start empty each time.
+    PR #72's 60 s balance cache, 30 min last confirmed list and single-flight
+    sat in module globals and never worked in production: with the LIVE US
+    ledger empty, every page request read the KIS overseas balance (three
+    exchanges), sharing the KIS limit with domestic exit orders.
+
+    Each call below execs api.py again, as a real request does."""
+
+    def setUp(self):
+        _reset_shared()
+        self.addCleanup(_reset_shared)
+        self.now = [1000.0]
+        clock = mock.patch.object(time, "monotonic", lambda: self.now[0])
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    @staticmethod
+    def request(engine, verify_broker=False):
+        return _load_api()["_us_positions_view"](engine, verify_broker=verify_broker)
+
+    def test_empty_ledger_reads_balance_once_per_ttl(self):
+        broker = _Broker([])
+        engine = _engine({}, ledger_rows=[], broker=broker)  # LIVE: nothing on the ledger
+        for verify in (False, True, False, True, False):
+            result = self.request(engine, verify_broker=verify)
+            self.now[0] += 5
+        self.assertEqual(broker.calls, 1)
+        self.assertTrue(result["positions_verified"])
+        self.now[0] += 60
+        self.request(engine)
+        self.assertEqual(broker.calls, 2)  # TTL over: read again.
+
+    def test_last_confirmed_list_is_kept_across_requests(self):
+        self.request(_engine({"SMX.US": SMX_STATE}, broker=_Broker([SMX_BROKER])), verify_broker=True)
+        self.now[0] += 61  # balance cache expired, last confirmed list still fresh
+        failed = _engine({}, ledger_rows=[], visible=False, broker=_Broker(error="timeout"))
+        result = self.request(failed)
+        (row,) = result["active_positions"]
+        self.assertEqual((row["symbol"], row["stale"]), ("SMX", True))
+        self.assertEqual(result["positions_source"], "last_good")
+        self.assertFalse(result["positions_verified"])
+        other = _engine({}, ledger_rows=[], visible=False, broker=_Broker(error="timeout"))
+        other.struct = SimpleNamespace(live_data_scope="account-b")
+        self.assertEqual(self.request(other)["active_positions"], [])  # Never another account's list.
+        self.now[0] += 1800
+        self.assertEqual(self.request(failed)["active_positions"], [])  # Older than 30 min.
+
+    @staticmethod
+    def failures():
+        return sys.__dict__.get(SHARED_KEY, {}).get("broker_failures", {})
+
+    def test_failed_read_is_not_retried_for_20_seconds(self):
+        broker = _Broker(error="EGW00201")
+        engine = _engine({}, ledger_rows=[], broker=broker)  # LIVE: nothing on the ledger
+        first = self.request(engine)
+        self.assertEqual(broker.calls, 1)
+        self.assertIn("EGW00201", self.failures()["default"]["error"])
+        for step, verify in ((5, True), (14, False)):  # 5 s, 19 s after the failure
+            self.now[0] += step
+            waiting = self.request(engine, verify_broker=verify)
+            self.assertEqual(broker.calls, 1)
+            self.assertEqual(waiting["active_positions"], [])
+            self.assertFalse(waiting["positions_verified"])  # Never "no holdings".
+            self.assertIn("조회 실패(잠시 뒤 재시도)", waiting["positions_message"])
+            self.assertIn("보유 없음으로 판단하지 마세요", waiting["positions_message"])
+        self.assertFalse(first["positions_verified"])
+        self.now[0] += 2  # 21 s
+        self.request(engine)
+        self.assertEqual(broker.calls, 2)
+        self.now[0] += 21
+        broker.error, broker.holdings = None, []
+        result = self.request(engine)
+        self.assertEqual(broker.calls, 3)
+        self.assertTrue(result["positions_verified"])
+        self.assertNotIn("default", self.failures())  # Success clears the record.
+
+    def test_waiting_after_failure_keeps_last_confirmed_list(self):
+        self.request(_engine({"SMX.US": SMX_STATE}, broker=_Broker([SMX_BROKER])), verify_broker=True)
+        self.now[0] += 61
+        broker = _Broker(error="timeout")
+        failed = _engine({}, ledger_rows=[], visible=False, broker=broker)
+        for _ in range(2):
+            result = self.request(failed)
+            (row,) = result["active_positions"]
+            self.assertEqual((row["symbol"], row["stale"]), ("SMX", True))
+            self.assertEqual(result["positions_source"], "last_good")
+            self.assertFalse(result["positions_verified"])
+            self.now[0] += 5
+        self.assertEqual(broker.calls, 1)
+
+    def test_failure_wait_is_per_account(self):
+        self.request(_engine({}, ledger_rows=[], broker=_Broker(error="timeout")))
+        broker_b = _Broker([])
+        account_b = _engine({}, ledger_rows=[], broker=broker_b)
+        account_b.struct = SimpleNamespace(live_data_scope="account-b")
+        self.assertTrue(self.request(account_b)["positions_verified"])
+        self.assertEqual(broker_b.calls, 1)
+
+    def test_concurrent_requests_share_one_balance_read(self):
+        broker = _BlockingBroker([SMX_BROKER])
+        engine = _engine({}, ledger_rows=[], broker=broker)
+        results = {}
+
+        def run(name):
+            results[name] = self.request(engine)
+
+        first = threading.Thread(target=run, args=("first",))
+        first.start()
+        self.assertTrue(broker.entered.wait(5))
+        second = threading.Thread(target=run, args=("second",))
+        second.start()
+        second.join(0.3)
+        self.assertTrue(second.is_alive())  # Waiting on the first request's read.
+        broker.release.set()
+        first.join(5)
+        second.join(5)
+        self.assertEqual(broker.calls, 1)
+        for name in ("first", "second"):
+            self.assertEqual([r["symbol"] for r in results[name]["active_positions"]], ["SMX"])
 
 
 class UsHoldingsWiringTests(unittest.TestCase):
