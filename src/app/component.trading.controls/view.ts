@@ -30,6 +30,14 @@ export class Component implements OnInit, OnDestroy {
     public symbol = '';
     public pending: any = null;
     public acknowledged = false;
+    // Unlocking: what the day-trade ledger holds of the symbol (lock_notice).
+    public notice: any = null;
+    public noticeLoading = false;
+    public noticeError = '';
+    public get noticeBlocking(): boolean {
+        return !!this.pending?.symbol && this.pending?.locked === false
+            && (this.noticeLoading || !!this.noticeError || !this.notice || !!this.notice?.blocked);
+    }
     public brokerPositions: any[] = [];
     public holdingsMessage = '';
     public holdingsBusy = false;
@@ -148,32 +156,60 @@ export class Component implements OnInit, OnDestroy {
     public async lock(symbol: string, locked: boolean) {
         symbol = symbol.trim().toUpperCase();
         if (!symbol || this.busy || !this.state) return;
-        if (!locked) await this.warn({symbol, locked});
+        if (!locked) {
+            await this.warn({symbol, locked});
+            await this.loadNotice(symbol);
+        }
         else await this.save({symbol, locked});
     }
     public async warn(data: any) {
         this.pending = data;
         this.acknowledged = false;
+        this.notice = null;
+        this.noticeError = '';
         await this.service.render();
     }
-    public async confirm() {
-        if (!this.pending || !this.acknowledged || this.busy) return;
-        await this.save({...this.pending, confirmation: this.state.warning_version});
+    private async loadNotice(symbol: string) {
+        this.noticeLoading = true;
+        await this.service.render();
+        try {
+            const res = await wiz.call('lock_notice', {symbol}, {timeout: 8000});
+            if (res.code !== 200) throw new Error(res.data?.message || '단타 장부의 보유 수량을 확인하지 못했습니다.');
+            if (this.pending?.symbol === symbol) this.notice = res.data;
+        } catch (e: any) {
+            if (this.pending?.symbol === symbol) this.noticeError = e?.message || '단타 장부의 보유 수량을 확인하지 못했습니다. 취소 후 다시 시도하세요.';
+        } finally {
+            this.noticeLoading = false;
+            await this.service.render();
+        }
     }
-    public async cancel() { this.pending = null; await this.service.render(); }
+    public async confirm() {
+        if (!this.pending || !this.acknowledged || this.busy || this.noticeBlocking) return;
+        const data: any = {...this.pending, confirmation: this.state.warning_version};
+        if (this.notice?.requires_ack) data.holding_ack = this.notice.ack;
+        await this.save(data);
+    }
+    public async cancel() { this.pending = null; this.notice = null; this.noticeError = ''; await this.service.render(); }
     private async save(data: any) {
         this.busy = true;
         this.error = '';
         await this.service.render();
         try {
             const res = await wiz.call('save', data, {timeout: 10000});
-            if (res.code !== 200) throw new Error(res.data?.message || '저장 결과를 확인하지 못했습니다. 다시 조회하세요.');
+            if (res.code !== 200) {
+                const err: any = new Error(res.data?.message || '저장 결과를 확인하지 못했습니다. 다시 조회하세요.');
+                err.rejected = res.code === 400;
+                throw err;
+            }
             this.state = res.data; this.pending = null; this.symbol = '';
-        } catch (_) {
+        } catch (e: any) {
             this.state = null;
             this.pending = null;
-            this.error = '저장 결과 확인 실패. 적용 여부를 다시 조회한 뒤 조작해주세요.';
+            // 400: the server refused and applied nothing; show why.
+            this.error = e?.rejected ? `적용하지 않았습니다: ${e.message}` : '저장 결과 확인 실패. 적용 여부를 다시 조회한 뒤 조작해주세요.';
         } finally {
+            this.notice = null;
+            this.noticeError = '';
             this.busy = false;
             await this.service.render();
         }

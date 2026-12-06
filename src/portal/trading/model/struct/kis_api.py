@@ -703,19 +703,38 @@ class KisApi:
         before anything is sent (sells and cancels are never held)."""
         if str(method or "").upper() != "POST" or "/trading/" not in str(path or ""):
             return self._send_request(method, path, tr_id, params=params, body=body, retries=retries, tr_cont=tr_cont)
+        # Per order request, before any check can refuse it: a flag left from
+        # an earlier order on this thread must not mark this one as sent.
+        _REQUEST_OPTIONS.order_sent = False
         verifier = self._trade_verifier()
         if verifier is not None and str(tr_id or "").upper() in _VERIFIED_BUY_TR_IDS:
             verifier.assert_buy_allowed((body or {}).get("PDNO") or (body or {}).get("OVRS_PDNO") or "")
         if verifier is None or path not in _VERIFIED_ORDER_PATHS:
-            return self._send_request(method, path, tr_id, params=params, body=body, retries=retries, tr_cont=tr_cont)
-        _REQUEST_OPTIONS.order_sent = False
+            try:
+                return self._send_request(method, path, tr_id, params=params, body=body, retries=retries, tr_cont=tr_cont)
+            except Exception as exc:
+                self._mark_order_sent(exc)
+                raise
         try:
             data = self._send_request(method, path, tr_id, params=params, body=body, retries=retries, tr_cont=tr_cont)
         except Exception as exc:
+            self._mark_order_sent(exc)
             self._record_for_verification(verifier, path, tr_id, body, None, getattr(_REQUEST_OPTIONS, "order_sent", False), exc)
             raise
         self._record_for_verification(verifier, path, tr_id, body, data, True, None)
         return data
+
+    @staticmethod
+    def _mark_order_sent(exc):
+        """Tell the caller whether the failed order may have reached KIS:
+        exc.order_sent is True once the POST went out (the outcome is then
+        unknown, never "not sent"). Errors raised before _request (order plan,
+        account number) and KIS rejections (raised by the caller from an
+        answer) carry no such attribute. Nothing is re-sent here."""
+        try:
+            exc.order_sent = bool(getattr(_REQUEST_OPTIONS, "order_sent", False))
+        except Exception:
+            pass
 
     def _record_for_verification(self, verifier, path, tr_id, body, data, sent, error):
         try:

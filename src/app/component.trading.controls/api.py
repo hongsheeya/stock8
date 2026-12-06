@@ -29,6 +29,20 @@ def holdings():
     wiz.response.status(200, {'holdings': rows, 'message': ('·'.join(errors) + ' 보유 조회 실패. 빈 잔고로 판단하지 마세요.') if errors else ''})
 
 
+def lock_notice():
+    """What unlocking a symbol does to the day-trade ledger's holdings of it.
+    Read-only; save() checks the same notice again before unlocking."""
+    trading = _trading()
+    symbol = str(wiz.request.query('symbol', '') or '')
+    try:
+        notice = trading.order_policy.holding_notice(symbol)
+    except ValueError as exc:
+        wiz.response.status(400, message=str(exc))
+    except Exception:
+        wiz.response.status(503, message='단타 장부의 보유 수량을 확인하지 못했습니다. 잠금 해제 전 다시 확인하세요.')
+    wiz.response.status(200, {key: notice.get(key) for key in ('symbol', 'notices', 'requires_ack', 'ack', 'blocked')})
+
+
 def save():
     if request.method != 'POST':
         wiz.response.status(405, message='POST 요청만 허용됩니다.')
@@ -74,7 +88,8 @@ def save():
             locked = str(wiz.request.query('locked', '')).lower()
             if locked not in ('true', 'false'):
                 raise ValueError('잠금 값을 확인하세요.')
-            state = trading.order_policy.update(symbol=symbol, locked=locked == 'true', confirmation=confirmation)
+            state = trading.order_policy.update(symbol=symbol, locked=locked == 'true', confirmation=confirmation,
+                                                holding_ack=str(wiz.request.query('holding_ack', '') or ''))
         else:
             raise ValueError('전략 또는 종목을 선택하세요.')
     except (ValueError, RuntimeError) as exc:
