@@ -8038,13 +8038,17 @@ class DomesticDaytradeEngine:
         if hasattr(_sys, _CACHE_TS_KEY):
             delattr(_sys, _CACHE_TS_KEY)
 
-    def period_trade_summary(self, date_from="", date_to="", sync_broker=True, broker_lookback_days=0, include_valuation=True):
+    def period_trade_summary(self, date_from="", date_to="", sync_broker=True, broker_lookback_days=0, include_valuation=True, market=None):
         """
         지정된 기간 동안의 거래 내역을 KIS 증권사 실체결 데이터와 동기화하여 FIFO 방식으로 손익을 집계합니다.
         - KIS API를 통해 해당 기간의 모든 체결 내역을 가져옵니다.
         - 로컬 DB의 거래 로그와 통합하고, KIS 데이터를 기준으로 보정합니다.
         - 모든 거래를 시간순으로 재처리하여 정확한 P&L을 계산합니다.
+        - market="KS"/"US": 그 시장의 체결·잔여 포지션·합계만 집계합니다. 12-05 국장
+          일지에 SMX 잔여 포지션이 섞이고 달러 손익이 원화 합계에 더해졌습니다.
+          None(기본)은 모든 시장으로, 대시보드와 미장 화면(자체 필터)은 그대로입니다.
         """
+        market_only = self._market_key(market) if str(market or "").strip() else ""
         today = self._now()
         d_from_str = self._date_compact(date_from) if date_from else today.strftime("%Y%m%d")
         d_to_str = self._date_compact(date_to) if date_to else today.strftime("%Y%m%d")
@@ -8065,23 +8069,26 @@ class DomesticDaytradeEngine:
             history_from = d_from_str
             if lookback_days > 0:
                 history_from = (datetime.datetime.strptime(d_from_str, "%Y%m%d") - datetime.timedelta(days=lookback_days)).strftime("%Y%m%d")
+            # A one-market summary skips the other market's history reads.
             try:
-                domestic_fills = self._broker().get_domestic_fills_by_date(history_from, d_to_str)
-                if domestic_fills:
-                    broker_sync_sources.append("domestic")
-                broker_fills.extend(domestic_fills or [])
-                broker_sync_status_by_market["KS"] = True
+                if market_only != "US":
+                    domestic_fills = self._broker().get_domestic_fills_by_date(history_from, d_to_str)
+                    if domestic_fills:
+                        broker_sync_sources.append("domestic")
+                    broker_fills.extend(domestic_fills or [])
+                    broker_sync_status_by_market["KS"] = True
             except Exception as e:
                 broker_sync_errors.append(f"domestic:{str(e)}")
             try:
-                overseas_fills = self._broker().get_overseas_fills_by_date(history_from, d_to_str)
-                if overseas_fills:
-                    broker_sync_sources.append("overseas")
-                broker_fills.extend(overseas_fills or [])
-                broker_sync_status_by_market["US"] = True
+                if market_only != "KS":
+                    overseas_fills = self._broker().get_overseas_fills_by_date(history_from, d_to_str)
+                    if overseas_fills:
+                        broker_sync_sources.append("overseas")
+                    broker_fills.extend(overseas_fills or [])
+                    broker_sync_status_by_market["US"] = True
             except Exception as e:
                 broker_sync_errors.append(f"overseas:{str(e)}")
-            if not (_PAPER_MODE and DomesticDaytradeEngine._KIS_PERIOD_PROFIT_UNSUPPORTED):
+            if market_only != "US" and not (_PAPER_MODE and DomesticDaytradeEngine._KIS_PERIOD_PROFIT_UNSUPPORTED):
                 try:
                     broker_trade_profit = self._broker().get_domestic_period_trade_profit(d_from_str, d_to_str)
                     broker_trade_profit_rows = list(broker_trade_profit.get("rows", []) or [])
@@ -8217,6 +8224,13 @@ class DomesticDaytradeEngine:
 
         # 통합된 거래 목록을 시간순으로 정렬
         sorted_trades = sorted(all_trades.values(), key=lambda x: x["created_str"])
+        if market_only:
+            # Logs, carry-overs, remaining positions and totals all come from
+            # these rows; a symbol trades in one market only.
+            sorted_trades = [row for row in sorted_trades
+                             if self._market_key(row.get("market", ""), row.get("symbol", "")) == market_only]
+            broker_orders = [row for row in broker_orders
+                             if self._market_key(row.get("market", ""), row.get("symbol", "")) == market_only]
 
         # 4. 손익 재계산
         buy_queues = {}
@@ -8860,6 +8874,7 @@ class DomesticDaytradeEngine:
         return {
             "date_from": self._date_display(d_from_str),
             "date_to": self._date_display(d_to_str),
+            "market_filter": market_only,
             "trade_count": trade_count,
             "buy_count": buy_count,
             "sell_count": sell_count,
