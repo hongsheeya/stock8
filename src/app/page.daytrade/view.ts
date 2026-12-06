@@ -48,6 +48,11 @@ export class Component implements OnInit, OnDestroy {
     public featureSnapshot: any = {};
     public backtestSummary: any = null;
     public activePositions: any[] = [];
+    // false: the ledger or the KIS balance could not be read, so an empty
+    // list is not "no holdings" (positionsMessage says why).
+    public positionsVerified: boolean | null = null;
+    public positionsMessage: string = '';
+    public positionsSummary: any = null;
     // KS direction-trend ETFs (KODEX 레버리지/인버스 계열): listed in the lock
     // manager so LIVE can unlock them before the first entry.
     public regimeEtfs: string[] = ['122630', '233740', '252670', '114800', '251340'];
@@ -136,7 +141,7 @@ export class Component implements OnInit, OnDestroy {
         // The worker's persisted PAPER seed is authoritative on first load.
         // Sending the component's placeholder (₩5M) here made the page show a
         // different budget from the unattended worker until the user saved it.
-        const request = this.api('bootstrap', { seed: 0 });
+        const request = this.api('bootstrap', { seed: 0, positions_detail: 'full' });
         const timeout = new Promise<{ code: number; data: any }>((resolve) => {
             window.setTimeout(() => resolve({ code: 202, data: { delayed: true } }), 4000);
         });
@@ -173,6 +178,7 @@ export class Component implements OnInit, OnDestroy {
         this.kisStatus = data.kis_status || null;
         this.workerStatus = data.worker_status || null;
         this.activePositions = data.active_positions || [];
+        this.applyPositionsMeta(data);
         this.autoEnabled = data.auto_enabled === true;
         this.applyBudgetStatus(data.budget_status || {}, data.max_affordable_per_share || 0);
         this.applyRecommendation(data.recommendation || null);
@@ -237,6 +243,13 @@ export class Component implements OnInit, OnDestroy {
         }
     }
 
+    private applyPositionsMeta(data: any) {
+        if (!data || !('positions_verified' in data)) return;
+        this.positionsVerified = data.positions_verified === true;
+        this.positionsMessage = String(data.positions_message || '');
+        this.positionsSummary = data.positions_summary || null;
+    }
+
     public trackByPositionCard(index: number, item: any): string {
         return `${String(item?.market || 'KS')}:${String(item?.symbol || '')}:${String(item?.strategy_id || '')}`;
     }
@@ -249,9 +262,11 @@ export class Component implements OnInit, OnDestroy {
             const { code, data } = await this.api('active_positions_snapshot', {
                 market: 'KS',
                 refresh_quotes: 'false',
+                positions_detail: 'full',
             });
             if (code === 200) {
                 this.activePositions = data.active_positions || [];
+                this.applyPositionsMeta(data);
                 const selected = this.activePositions.find((item: any) => String(item?.symbol || '') === String(this.symbol || ''));
                 if (selected) {
                     this.syncSelectedPositionCard(selected);
@@ -977,6 +992,7 @@ export class Component implements OnInit, OnDestroy {
                 strategy: this.strategyCode,
                 seed: this.seed,
                 force_refresh: forceRefresh ? 'true' : 'false',
+                positions_detail: 'full',
             });
             if (code !== 200) {
                 this.errorMessage = data?.message || '실시간 상태 조회 실패';
@@ -994,6 +1010,7 @@ export class Component implements OnInit, OnDestroy {
                 };
                 this.tradePlan = data.plan || {};
                 this.activePositions = data.active_positions || [];
+                this.applyPositionsMeta(data);
                 this.budgetStatus = data.budget_status || this.budgetStatus;
                 this.kisStatus = data.kis_status || this.kisStatus;
                 this.autoEnabled = data.auto_enabled === true;
@@ -1056,12 +1073,39 @@ export class Component implements OnInit, OnDestroy {
         return SHORT_STRATEGY[id] || item?.strategy_name || this.strategyLabel(id) || '-';
     }
 
+    // Holdings with shares (a buy still waiting for its fill is listed, not counted).
+    public get heldPositionCount(): number {
+        return (this.activePositions || []).filter((item: any) => Number(item?.position_qty || 0) > 0).length;
+    }
+
+    // The P&L card is day-trade P&L: unlocked rows the day-trade ledger
+    // holds. Locked ledger rows (the manual refresh adopts private holdings)
+    // and balance-only rows are listed but left out; positionsMessage says
+    // how much. Rows without the flags predate them and all count.
+    private get ledgerPositions(): any[] {
+        return (this.activePositions || []).filter((item: any) =>
+            Number(item?.position_qty || 0) > 0 && (item?.in_ledger === undefined || item.in_ledger === true)
+            && (item?.lock_state === undefined || item.lock_state === 'unlocked'));
+    }
+
+    // No number when the ledger or the lock policy could not be read: a
+    // locked row might be in it (shown as 확인 불가, never as ₩0).
+    public get positionsKpiAvailable(): boolean {
+        if (this.positionsSummary && this.positionsSummary.kpi_available === false) return false;
+        return !(this.activePositions || []).some((item: any) =>
+            Number(item?.position_qty || 0) > 0 && item?.in_ledger === true && item?.lock_state === 'unknown');
+    }
+
+    public get ledgerPositionCount(): number {
+        return this.ledgerPositions.length;
+    }
+
     public get positionsPnl(): number {
-        return (this.activePositions || []).reduce((sum: number, item: any) => sum + Number(item?.pnl || 0), 0);
+        return this.ledgerPositions.reduce((sum: number, item: any) => sum + Number(item?.pnl || 0), 0);
     }
 
     public get positionsValue(): number {
-        return (this.activePositions || []).reduce(
+        return this.ledgerPositions.reduce(
             (sum: number, item: any) => sum + Number(item?.current_price || 0) * Number(item?.position_qty || 0), 0);
     }
 

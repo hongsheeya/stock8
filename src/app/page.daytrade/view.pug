@@ -51,8 +51,10 @@ div(*ngIf="!loading", class="dx-page")
     div(class="dx-kpis")
         div(class="dx-kpi")
             div(class="dx-kpi-label") 보유 평가손익
-            div(class="dx-kpi-value", [class]="tone(positionsPnl)") {{signedKrw(positionsPnl)}}
-            div(class="dx-kpi-sub") {{activePositionCount}}종목 · 평가 ₩{{formatNumber(positionsValue)}}
+            div(*ngIf="positionsKpiAvailable", class="dx-kpi-value", [class]="tone(positionsPnl)") {{signedKrw(positionsPnl)}}
+            div(*ngIf="!positionsKpiAvailable", class="dx-kpi-value is-muted") 확인 불가
+            div(*ngIf="positionsKpiAvailable", class="dx-kpi-sub") {{ledgerPositionCount}}종목 · 평가 ₩{{formatNumber(positionsValue)}}
+            div(*ngIf="!positionsKpiAvailable", class="dx-kpi-sub") 잠금 상태·장부 확인 뒤 표시
         div(class="dx-kpi")
             div(class="dx-kpi-label") 오늘 실현손익
             div(*ngIf="dailyLog", class="dx-kpi-value", [class]="tone(dailyLog.realized_profit_net)") {{signedKrw(dailyLog.realized_profit_net)}}
@@ -73,9 +75,10 @@ div(*ngIf="!loading", class="dx-page")
     section(class="dx-card")
         div(class="dx-card-head")
             h2 보유 종목
-                span(class="dx-count") {{activePositionCount}}
+                span(class="dx-count") {{heldPositionCount}}
             small 5초마다 갱신 · 행을 누르면 아래 판단이 바뀝니다
-        div(*ngIf="activePositionCount === 0", class="dx-empty") 보유 중인 단타 종목이 없습니다.
+        div(*ngIf="activePositionCount === 0", class="dx-empty") {{positionsVerified === false ? (positionsMessage || '보유를 확인하지 못했습니다. 보유 없음으로 판단하지 마세요.') : '보유 중인 단타 종목이 없습니다.'}}
+        p(*ngIf="activePositionCount > 0 && positionsMessage", class="dx-muted", role="status") {{positionsMessage}}
         div(*ngIf="activePositionCount > 0", class="dx-table-wrap")
             table(class="dx-table")
                 thead
@@ -93,6 +96,7 @@ div(*ngIf="!loading", class="dx-page")
                             div(class="dx-sym")
                                 strong {{item.name || item.symbol}}
                                 small {{item.symbol}}
+                                small(*ngIf="item.status_label", class="dx-down") {{item.status_label}}
                         td
                             span(class="dx-strategy") {{shortStrategy(item)}}
                         td(class="num") {{formatNumber(item.position_qty)}}주

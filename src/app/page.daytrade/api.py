@@ -1,7 +1,10 @@
 import traceback as _tb
 import os as _os
+import sys as _sys
 import time as _time
 import copy as _copy
+import datetime as _datetime
+import threading as _threading
 
 _TIME = wiz.model("portal/trading/kst")
 
@@ -27,6 +30,29 @@ _ACTIVE_POSITIONS_CACHE_TTL_SEC = 4.0
 _active_positions_cache = {}
 _ACTIVE_POSITION_QUOTE_TTL_SEC = 4.0
 _active_position_quote_cache = {}
+# 12-05: the holdings list read only the day-trade ledger and dropped every
+# symbol analysis_allowed() refused: locked ones, and all of them when the
+# lock policy could not be read. The manual refresh merged the overseas
+# balance instead (SMX, SOXL on the KS list until the next poll). Holdings
+# now come from the ledger and the KIS domestic balance, KS only, the way
+# page.daytrade.us does it for US (PR #72).
+_KS_BROKER_HOLDINGS_TTL_SEC = 60.0
+_KS_BROKER_HOLDINGS_TIMEOUT_SEC = 8.0
+# After a failed balance read KIS is not called again for this long, per
+# account (page.daytrade.us does the same, _US_BROKER_HOLDINGS_RETRY_SEC).
+_KS_BROKER_HOLDINGS_RETRY_SEC = 20.0
+_KS_LAST_GOOD_MAX_AGE_SEC = 1800.0
+_KS_US_MARKETS = ("US", "NYSE", "NASD", "NASDAQ", "AMEX", "NYS")
+# WIZ builds this file into a fresh namespace on every request, so a module
+# global here lasts one request. What the holdings view keeps between
+# requests (balance per account, last confirmed list, the 4 s view, the
+# last failed balance read, the in-flight read) lives on sys, once per
+# process. Bump the key if the shape changes. The engine's own balance
+# cache is only read, never written: it also carries the budget's cash fields.
+_KS_SHARED = _sys.__dict__.setdefault("_stock8_ks_holdings_view_v1", {})
+for _ks_key in ("broker", "broker_failures", "last_good", "view", "events"):
+    _KS_SHARED.setdefault(_ks_key, {})
+_KS_SHARED.setdefault("lock", _threading.Lock())
 _BROKER_SYNC_LOOKBACK_DAYS = 7
 _TRADING_MODE = str(_os.environ.get("TRADING_MODE", "PAPER") or "PAPER").strip().upper()
 _DAYTRADE_HARD_LOCKED = str(_os.environ.get("STOCK8_DAYTRADE_HARD_LOCK", "false")).lower() in ("1", "true", "yes", "on")
@@ -287,55 +313,605 @@ def _active_position_sort_key(row):
     return (opened_at == "", opened_at, symbol, strategy_id)
 
 
-def _fast_active_positions_snapshot(market="KS", refresh_quotes=True):
-    engine = _engine()
-    market_key = str(market or "KS").upper().strip()
-    cache_key = f"{market_key}:{'quotes' if refresh_quotes else 'state'}"
-    cached = _active_positions_cache.get(cache_key)
-    if isinstance(cached, dict):
-        age = _time.monotonic() - float(cached.get("ts", 0) or 0)
-        if age < _ACTIVE_POSITIONS_CACHE_TTL_SEC:
-            return [row for row in _copy.deepcopy(cached.get("payload", [])) if engine.analysis_allowed(row.get('symbol', ''))]
+def _singleflight(key, builder, timeout_sec=60.0):
+    lock, events = _KS_SHARED["lock"], _KS_SHARED["events"]
+    leader = False
+    with lock:
+        event = events.get(key)
+        if event is None:
+            event = _threading.Event()
+            events[key] = event
+            leader = True
+    if leader:
+        try:
+            return builder(), True
+        finally:
+            with lock:
+                event.set()
+                events.pop(key, None)
+    event.wait(timeout=timeout_sec)
+    return None, False
 
-    engine = _engine()
+
+def _ks_account_scope(engine):
+    """Cache scope: one broker account (LIVE ledgers are per account)."""
+    try:
+        return str(engine.struct.live_data_scope or "default")
+    except Exception:
+        return "default"
+
+
+def _ks_is_krx_code(symbol):
+    symbol = str(symbol or "").strip().upper()
+    return len(symbol) == 6 and symbol[:1].isdigit() and symbol.isalnum()
+
+
+def _ks_is_domestic(engine, row):
+    """A KRX/NXT listing. A row without a market is judged by its code the
+    way the engine does (SMX → US, 005930 → KS)."""
+    row = row or {}
+    market = str(row.get("market", "") or "").strip().upper()
+    symbol = str(row.get("symbol", "") or "").strip().upper()
+    if not symbol or market in _KS_US_MARKETS:
+        return False
+    try:
+        return engine._market_key(market, symbol) == "KS"
+    except Exception:
+        return market in ("KS", "KQ", "KR", "KRX", "NXT") or _ks_is_krx_code(symbol)
+
+
+def _ks_reserved(engine, symbol):
+    """Shares another strategy owns: SOXL, open infinite-buy cycles, the
+    PAPER trend hold (QLD/SSO). analysis_allowed() drops the same set."""
+    symbol = str(symbol or "").strip().upper()
+    if symbol == "SOXL":
+        return True
+    try:
+        return bool(engine._is_infinite_buy_symbol(symbol, "US"))
+    except Exception:
+        # Ownership unknown. Those strategies hold US tickers only, so a
+        # KRX code is not theirs; anything else is left out.
+        return not _ks_is_krx_code(symbol)
+
+
+def _ks_lock_policy(engine):
+    """Symbol locks read for display only: (symbols, default_locked, error).
+
+    Same rule as engine.analysis_allowed(): a symbol is unlocked only when
+    its value is False, and LIVE locks a symbol it does not list. That check
+    answers "locked" for every symbol when the policy cannot be read, which
+    hid every holding; here an unreadable policy leaves the rows visible and
+    marks them unknown. Orders and exits keep using analysis_allowed()."""
+    default_locked = _TRADING_MODE != "PAPER"
+    try:
+        policy = getattr(engine.struct, "order_policy", None)
+        if policy is None:
+            if default_locked:
+                return None, default_locked, "잠금 상태 확인 불가 (주문 권한 정보 없음)"
+            return {}, default_locked, ""
+        state = policy.read()
+    except Exception as e:
+        return None, default_locked, f"잠금 상태 확인 불가 ({str(e)[:60]})"
+    symbols = state.get("symbols") if isinstance(state, dict) else None
+    if not isinstance(symbols, dict):
+        return None, default_locked, "잠금 상태 확인 불가 (잠금 데이터 형식 오류)"
+    return symbols, default_locked, ""
+
+
+def _ks_lock_state(symbols, default_locked, symbol):
+    if symbols is None:
+        return "unknown"
+    return "unlocked" if symbols.get(str(symbol or "").strip().upper(), default_locked) is False else "locked"
+
+
+def _ks_ledger_view(engine):
+    """KS ledger rows, the raw state map and why the ledger is unknown ("" if read).
+
+    _load_state_map() answers {} both when nothing is held and when it could
+    not look: PAPER hides the shared file from a request whose admin check
+    failed (that answer is cached for 60 s) and an unreadable file reads as
+    {}. Only the first case may be shown as "no holdings"."""
+    try:
+        rows = [dict(row or {}) for row in (engine.active_positions_from_state() or []) if _ks_is_domestic(engine, row)]
+        state_map = engine._load_state_map() or {}
+    except Exception as e:
+        return [], {}, f"단타 장부를 읽지 못했습니다 ({str(e)[:80]})"
+    if rows or state_map:
+        return rows, state_map, ""
+    try:
+        visible = bool(engine._daytrade_state_visible())
+    except Exception:
+        visible = False
+    if not visible:
+        # The page guard already confirmed an admin; this is a failed check.
+        return [], {}, "단타 장부 접근 확인이 지연되었습니다"
+    try:
+        path = engine._state_path()
+        fs = engine._fs()
+        text = fs.read.text(path, default="") if fs.exists(path) else ""
+    except Exception:
+        text = None
+    if text is None or len(str(text).strip()) > 2:
+        return [], {}, "단타 장부 파일을 읽지 못했습니다"
+    return [], state_map, ""
+
+
+def _ks_normalize_holdings(holdings):
     rows = []
-    for row in (engine.active_positions_from_state() or []):
-        if not engine.analysis_allowed(row.get('symbol', '')):
-            continue
-        row_market = str(row.get("market", "KS") or "KS").upper()
-        if market_key == "US":
-            if row_market not in ("US", "NYSE", "NASD", "AMEX", "NYS"):
-                continue
-        elif row_market not in ("KS", "KQ", "KR"):
-            continue
-
-        item = dict(row or {})
-        if refresh_quotes and market_key != "US":
-            symbol = str(item.get("symbol", "") or "").strip()
-            if symbol != "":
-                try:
-                    quote = _cached_domestic_quote(symbol)
-                    price = _safe_float((quote or {}).get("price", 0), 0)
-                    qty = _safe_int(item.get("position_qty", 0), 0)
-                    avg_price = _safe_float(item.get("avg_price", 0), 0)
-                    if price > 0:
-                        pnl = ((price - avg_price) * qty) if avg_price > 0 else 0.0
-                        pnl_pct = ((price - avg_price) / avg_price * 100) if avg_price > 0 else 0.0
-                        item["current_price"] = round(price, 4)
-                        item["pnl"] = round(pnl, 2)
-                        item["pnl_pct"] = round(pnl_pct, 2)
-                        item["updated_at"] = str((quote or {}).get("timestamp", item.get("updated_at", "")) or item.get("updated_at", ""))
-                        item["source"] = "quote_fast"
-                except Exception:
-                    pass
-        rows.append(item)
-
-    rows.sort(key=_active_position_sort_key)
-    _active_positions_cache[cache_key] = {
-        "ts": _time.monotonic(),
-        "payload": _copy.deepcopy(rows),
-    }
+    for item in holdings or []:
+        item = dict(item or {})
+        symbol = str(item.get("symbol", "") or "").strip().upper()
+        try:
+            qty = int(float(item.get("qty", 0) or 0))
+        except (TypeError, ValueError):
+            qty = 0
+        if symbol and qty > 0:
+            rows.append({**item, "symbol": symbol, "qty": qty,
+                         "market": str(item.get("market", "") or "KS").strip().upper()})
     return rows
+
+
+def _ks_engine_balance_holdings(scope):
+    """(holdings, age) from the engine's balance read (_fetch_kis_balance_raw,
+    shared with the budget) when it answered less than a TTL ago, else
+    (None, 0). Spares a second KIS call right after the page's budget read
+    or a worker's. The engine keys that cache per account on LIVE only."""
+    suffix = "" if _TRADING_MODE == "PAPER" else ":" + scope
+    cached = getattr(_sys, "_trading_kis_balance_cache_v2" + suffix, None)
+    age = _time.time() - _safe_float(getattr(_sys, "_trading_kis_balance_cache_ts" + suffix, 0.0), 0.0)
+    if not isinstance(cached, dict) or cached.get("holdings_ok") is not True:
+        return None, 0.0
+    holdings = cached.get("holdings")
+    if not isinstance(holdings, list) or not (0.0 <= age < _KS_BROKER_HOLDINGS_TTL_SEC):
+        return None, 0.0
+    return holdings, age
+
+
+def _ks_ledger_signature(ledger_rows):
+    """What the ledger held when a balance was cached: a fill or an exit
+    since then changes it, and the cached balance is read again."""
+    return tuple(sorted((str(row.get("symbol", "") or "").strip().upper(),
+                         _safe_int(_safe_float(row.get("position_qty", 0), 0), 0)) for row in ledger_rows or []))
+
+
+def _ks_broker_cache_entry(scope, ledger_sig=None):
+    entry = _KS_SHARED["broker"].get(scope)
+    if not isinstance(entry, dict) or _time.monotonic() - float(entry.get("ts", 0.0) or 0.0) >= _KS_BROKER_HOLDINGS_TTL_SEC:
+        return None
+    if ledger_sig is not None and entry.get("ledger_sig") is not None and entry.get("ledger_sig") != ledger_sig:
+        return None
+    return entry
+
+
+def _ks_broker_holdings(engine, allow_fetch=True, fresh=False, ledger_sig=None):
+    """KS holdings from the KIS domestic balance: (rows, error, checked_at).
+
+    rows is None when the balance is unknown; never [] for a failed read.
+    fresh (manual refresh) drops this page's cached copy first. ledger_sig
+    (None when the ledger is unreadable) expires a copy cached before the
+    ledger last changed, so a fill or an exit is not shown against an old
+    balance for up to a TTL. A failed read keeps KIS uncalled for this
+    account for _KS_BROKER_HOLDINGS_RETRY_SEC (the manual refresh too), and
+    meanwhile answers as the failure did: unknown, never []."""
+    scope = _ks_account_scope(engine)
+    cache = _KS_SHARED["broker"]
+    failures = _KS_SHARED["broker_failures"]
+    if fresh:
+        cache.pop(scope, None)
+    entry = _ks_broker_cache_entry(scope, ledger_sig)
+    if entry:
+        return _copy.deepcopy(entry.get("rows", [])), "", entry.get("at", "")
+    holdings, age = _ks_engine_balance_holdings(scope)
+    if holdings is not None:
+        # The engine drops that cache after its own orders and fills.
+        rows = _ks_normalize_holdings(holdings)
+        stamp = (_kst_now() - _datetime.timedelta(seconds=age)).strftime("%Y-%m-%d %H:%M:%S")
+        cache[scope] = {"ts": _time.monotonic() - age, "rows": _copy.deepcopy(rows), "at": stamp, "ledger_sig": ledger_sig}
+        failures.pop(scope, None)
+        return rows, "", stamp
+    if not allow_fetch:
+        return None, "", ""
+    failure = failures.get(scope)
+    if isinstance(failure, dict) and _time.monotonic() - float(failure.get("ts", 0.0) or 0.0) < _KS_BROKER_HOLDINGS_RETRY_SEC:
+        detail = str(failure.get("error", "") or "")
+        return None, "국내 잔고 조회 실패(잠시 뒤 재시도)" + (f" · {detail}" if detail else ""), ""
+
+    def _fetch():
+        broker = engine._broker()
+        options = getattr(broker, "request_options", None)
+        if callable(options):
+            with options(timeout=_KS_BROKER_HOLDINGS_TIMEOUT_SEC, retries=0):
+                balance = broker.get_domestic_balance()
+        else:
+            balance = broker.get_domestic_balance()
+        holdings = balance.get("holdings") if isinstance(balance, dict) else None
+        if not isinstance(holdings, list):
+            raise RuntimeError("국내 잔고 응답에 보유 목록이 없습니다")
+        rows = _ks_normalize_holdings(holdings)
+        cache[scope] = {"ts": _time.monotonic(), "rows": _copy.deepcopy(rows),
+                        "at": _kst_now().strftime("%Y-%m-%d %H:%M:%S"), "ledger_sig": ledger_sig}
+        failures.pop(scope, None)
+        return rows
+
+    try:
+        rows, is_leader = _singleflight(f"ks_broker_holdings:{scope}", _fetch, timeout_sec=_KS_BROKER_HOLDINGS_TIMEOUT_SEC + 5)
+    except Exception as e:
+        detail = str(e)[:80]
+        failures[scope] = {"ts": _time.monotonic(), "error": detail}
+        return None, f"국내 잔고 조회 실패 ({detail})", ""
+    entry = _ks_broker_cache_entry(scope, ledger_sig)
+    if not is_leader:
+        if entry:
+            return _copy.deepcopy(entry.get("rows", [])), "", entry.get("at", "")
+        return None, "국내 잔고 조회가 지연되었습니다", ""
+    return _copy.deepcopy(rows), "", (entry or {}).get("at", "")
+
+
+def _ks_state_for(state_map, symbol, market=""):
+    symbol = str(symbol or "").strip()
+    for name in dict.fromkeys((str(market or "").strip().upper(), "KS", "KQ", "KR")):
+        if not name:
+            continue
+        state = state_map.get(f"{symbol}.{name}") or state_map.get(f"{symbol.upper()}.{name}")
+        if isinstance(state, dict):
+            return state
+    return {}
+
+
+_KS_ORDER_FIELDS = ("pending_sell_order_no", "pending_sell_type", "pending_sell_qty", "pending_sell_price",
+                    "pending_sell_placed_at", "pending_buy_order_no", "pending_buy_action", "pending_buy_qty",
+                    "pending_buy_price", "pending_buy_placed_at")
+
+
+def _ks_order_fields(state):
+    return {key: state.get(key) for key in _KS_ORDER_FIELDS if (state or {}).get(key) not in (None, "", 0, 0.0)}
+
+
+def _ks_order_status_label(state):
+    """Orders on the ledger still waiting for their fill."""
+    state = state or {}
+
+    def _when(value):
+        text = str(value or "")
+        return f" · {text[5:16]} 접수" if len(text) >= 16 else ""
+
+    labels = []
+    if state.get("pending_sell_order_no"):
+        kind = str(state.get("pending_sell_type", "") or "").upper()
+        if "STOP" in kind:
+            name = "손절 매도"
+        elif "JACKPOT" in kind:
+            name = "익절 매도"
+        elif "DELEVERAGE" in kind:
+            name = "비중 축소 매도"
+        elif kind == "SELL_FULL":
+            name = "전량 매도"
+        else:
+            name = "매도"
+        qty = _safe_int(_safe_float(state.get("pending_sell_qty", 0), 0), 0)
+        price = _safe_float(state.get("pending_sell_price", 0), 0)
+        # PRE_SELL_JACKPOT books "JACKPOT" for its limit order; the other
+        # exits are market orders and their price is the decision price.
+        limit = f" · 지정가 ₩{price:,.0f}" if kind == "JACKPOT" and price > 0 else ""
+        labels.append(f"{name} 체결 대기 {qty}주{limit}{_when(state.get('pending_sell_placed_at'))}")
+    if state.get("pending_buy_order_no"):
+        qty = _safe_int(_safe_float(state.get("pending_buy_qty", 0), 0), 0)
+        labels.append(f"매수 체결 대기 {qty}주{_when(state.get('pending_buy_placed_at'))}")
+    return " · ".join(labels)
+
+
+def _ks_apply_broker(item, broker, checked_at=""):
+    """Quantity and prices from the KIS balance row (the broker is authoritative)."""
+    qty = int(broker["qty"])
+    purchase = _safe_float(broker.get("purchase_amount", 0), 0)
+    avg = purchase / qty if purchase > 0 else (_safe_float(broker.get("avg_price", 0), 0) or _safe_float(item.get("avg_price", 0), 0))
+    eval_amount = _safe_float(broker.get("eval_amount", 0), 0)
+    price = (_safe_float(broker.get("current_price", 0), 0) or (eval_amount / qty if eval_amount > 0 else 0.0)
+             or _safe_float(item.get("current_price", 0), 0) or avg)
+    profit = _safe_float(broker.get("profit_loss", 0), 0)
+    item["broker_qty"] = qty
+    item["position_qty"] = qty
+    item["avg_price"] = round(avg, 4)
+    item["current_price"] = round(price, 4)
+    item["eval_amount"] = round(eval_amount if eval_amount > 0 else price * qty, 2)
+    item["pnl"] = round(profit if abs(profit) > 1e-9 else ((price - avg) * qty if avg > 0 else 0.0), 2)
+    item["pnl_pct"] = round((price - avg) / avg * 100, 2) if avg > 0 else 0.0
+    if checked_at:
+        item["updated_at"] = checked_at
+
+
+def _merge_ks_positions(engine, ledger_rows, state_map, broker_rows, lock_symbols, default_locked, checked_at=""):
+    """Ledger rows plus KIS domestic holdings, quantities and prices broker-first.
+
+    A ledger row the balance does not list stays visible with a warning; a
+    KIS holding the ledger misses is listed unless another strategy owns it.
+    Locked symbols stay listed with a label (orders and exits still skip
+    them); an order waiting on a symbol neither source holds is listed too."""
+    broker_by_symbol = {row["symbol"]: row for row in (broker_rows or []) if _ks_is_domestic(engine, row)}
+    merged, seen = [], set()
+
+    def _add(item, notes):
+        lock = _ks_lock_state(lock_symbols, default_locked, item["symbol"])
+        item["lock_state"] = lock
+        item["auto_trade_locked"] = None if lock == "unknown" else lock == "locked"
+        notes.append("자동매매 잠금" if lock == "locked" else ("잠금 상태 확인 불가" if lock == "unknown" else ""))
+        item["status_label"] = " · ".join(n for n in notes if n)
+        merged.append(item)
+        seen.add(item["symbol"])
+
+    for row in ledger_rows or []:
+        item = dict(row)
+        symbol = str(item.get("symbol", "") or "").strip().upper()
+        if not symbol or symbol in seen or _ks_reserved(engine, symbol):
+            continue
+        state = _ks_state_for(state_map, item.get("symbol", ""), item.get("market", ""))
+        item["symbol"] = symbol
+        item.update(_ks_order_fields(state))
+        notes = [_ks_order_status_label(state)]
+        ledger_qty = _safe_int(_safe_float(item.get("position_qty", 0), 0), 0)
+        item["ledger_qty"] = ledger_qty
+        # Day-trade P&L counts what the ledger holds, locked later or not.
+        item["in_ledger"] = ledger_qty > 0
+        broker = broker_by_symbol.get(symbol)
+        if broker_rows is not None and broker is None:
+            item["broker_qty"] = 0
+            notes.append("KIS 잔고에 없음 · 장부 확인 필요")
+        elif broker is not None:
+            _ks_apply_broker(item, broker, checked_at)
+            item["source"] = "ledger+broker"
+            if item["broker_qty"] != ledger_qty:
+                notes.append(f"장부 {ledger_qty}주 · KIS {item['broker_qty']}주")
+        _add(item, notes)
+
+    for symbol, broker in broker_by_symbol.items():
+        if symbol in seen or _ks_reserved(engine, symbol):
+            continue
+        state = _ks_state_for(state_map, symbol, broker.get("market", ""))
+        item = {
+            "symbol": symbol,
+            "market": str(broker.get("market", "") or "KS"),
+            "name": str(broker.get("name", "") or state.get("name", "") or symbol),
+            "strategy_id": state.get("strategy_id", ""),
+            # The page's strategy column shows this when there is no strategy.
+            "strategy_name": "장부 밖 보유",
+            "first_buy_date": state.get("first_buy_date", ""),
+            "ledger_qty": 0,
+            "in_ledger": False,
+            "source": "broker",
+            "broker_only": True,
+            **_ks_order_fields(state),
+        }
+        _ks_apply_broker(item, broker, checked_at)
+        _add(item, ["KIS 잔고 · 단타 장부에 수량 없음", _ks_order_status_label(state)])
+
+    for key, state in (state_map or {}).items():
+        if not isinstance(state, dict) or not (state.get("pending_buy_order_no") or state.get("pending_sell_order_no")):
+            continue
+        raw_symbol, _, key_market = str(key).rpartition(".")
+        symbol = str(state.get("symbol", "") or raw_symbol).strip().upper()
+        market = str(state.get("market", "") or key_market).strip().upper()
+        if not symbol or symbol in seen or not _ks_is_domestic(engine, {"symbol": symbol, "market": market}) \
+                or _ks_reserved(engine, symbol):
+            continue
+        price = _safe_float(state.get("last_price", 0), 0)
+        item = {
+            "symbol": symbol,
+            "market": market or "KS",
+            "name": str(state.get("name", "") or symbol),
+            "strategy_id": state.get("strategy_id", ""),
+            "position_qty": 0,
+            "ledger_qty": _safe_int(_safe_float(state.get("position_qty", 0), 0), 0),
+            "in_ledger": False,
+            "avg_price": round(_safe_float(state.get("avg_price", 0), 0), 4),
+            "current_price": round(price, 4),
+            "pnl": 0.0,
+            "pnl_pct": 0.0,
+            "updated_at": state.get("updated_at", ""),
+            "source": "ledger",
+            "pending_only": True,
+            **_ks_order_fields(state),
+        }
+        if broker_rows is not None:
+            item["broker_qty"] = 0
+        _add(item, [_ks_order_status_label(state)])
+    return merged
+
+
+def _ks_refresh_quotes(rows):
+    """Current prices for the holdings day trading manages. Locked or
+    unconfirmed ones keep the balance price, so listing them adds no calls."""
+    for item in rows:
+        qty = _safe_int(item.get("position_qty", 0), 0)
+        if item.get("lock_state") != "unlocked" or qty <= 0:
+            continue
+        try:
+            quote = _cached_domestic_quote(item.get("symbol", ""))
+        except Exception:
+            continue
+        price = _safe_float((quote or {}).get("price", 0), 0)
+        if price <= 0:
+            continue
+        avg_price = _safe_float(item.get("avg_price", 0), 0)
+        item["current_price"] = round(price, 4)
+        item["pnl"] = round((price - avg_price) * qty if avg_price > 0 else 0.0, 2)
+        item["pnl_pct"] = round((price - avg_price) / avg_price * 100 if avg_price > 0 else 0.0, 2)
+        item["updated_at"] = str((quote or {}).get("timestamp", "") or item.get("updated_at", ""))
+        item["price_source"] = "quote"
+
+
+def _ks_positions_view(engine, verify_broker=False, refresh_quotes=False, fresh=False):
+    """Holdings for the page, and whether an empty list really means none.
+
+    The KIS domestic balance is read when asked (polling, manual refresh) or
+    whenever the ledger alone would show nothing; otherwise a fresh cached
+    balance is merged. A failed read never turns into an empty list: the
+    last list confirmed by both sources is kept (marked stale) instead."""
+    ledger_rows, state_map, ledger_error = _ks_ledger_view(engine)
+    allow_fetch = bool(verify_broker or fresh or ledger_error or not ledger_rows)
+    ledger_sig = None if ledger_error else _ks_ledger_signature(ledger_rows)
+    broker_rows, broker_error, checked_at = _ks_broker_holdings(engine, allow_fetch=allow_fetch, fresh=fresh,
+                                                                ledger_sig=ledger_sig)
+    lock_symbols, default_locked, lock_error = _ks_lock_policy(engine)
+    rows = _merge_ks_positions(engine, ledger_rows, state_map, broker_rows, lock_symbols, default_locked, checked_at)
+    broker_ok = broker_rows is not None
+    ledger_ok = not ledger_error
+    notes = [n for n in (ledger_error, broker_error) if n]
+    stale = False
+    scope = _ks_account_scope(engine)
+    if ledger_ok and broker_ok:
+        _KS_SHARED["last_good"][scope] = {"ts": _time.monotonic(), "rows": _copy.deepcopy(rows),
+                                          "at": _kst_now().strftime("%H:%M:%S")}
+    elif not ledger_ok and not broker_ok:
+        last = _KS_SHARED["last_good"].get(scope)
+        if isinstance(last, dict) and _time.monotonic() - float(last.get("ts", 0.0) or 0.0) < _KS_LAST_GOOD_MAX_AGE_SEC:
+            rows = []
+            for row in _copy.deepcopy(last.get("rows", [])):
+                row["stale"] = True
+                row["status_label"] = " · ".join(n for n in (row.get("status_label", ""), f"{last.get('at', '')} 확인값") if n)
+                rows.append(row)
+            stale = True
+            notes.append(f"마지막으로 확인한 {last.get('at', '')} 보유를 표시합니다")
+    if not ledger_ok and broker_ok:
+        notes.append("KIS 잔고 기준으로 표시합니다")
+    if lock_error and any(row.get("lock_state") == "unknown" for row in rows):
+        notes.append(f"{lock_error} · 보유는 모두 표시합니다")
+    verified = ledger_ok and broker_ok
+    if not verified and not rows:
+        notes.append("보유 없음으로 판단하지 마세요")
+    if refresh_quotes and not stale:
+        _ks_refresh_quotes(rows)
+    rows.sort(key=_active_position_sort_key)
+    # A stale list comes from a read where the ledger answered.
+    summary = _ks_positions_summary(rows, ledger_read=ledger_ok or stale)
+    if rows and summary["kpi_note"]:
+        notes.append(summary["kpi_note"])
+    if verified:
+        source = "ledger+broker"
+    elif stale:
+        source = "last_good"
+    else:
+        source = "ledger" if ledger_ok else ("broker" if broker_ok else "unknown")
+    return {
+        "active_positions": rows,
+        "positions_verified": verified,
+        "positions_source": source,
+        "positions_checked_at": checked_at,
+        "positions_message": " · ".join(notes),
+        "positions_summary": summary,
+    }
+
+
+def _ks_won(value):
+    value = round(_safe_float(value, 0))
+    return f"-₩{abs(value):,.0f}" if value < 0 else f"₩{value:,.0f}"
+
+
+def _ks_positions_summary(rows, ledger_read=True):
+    """Counts and totals behind the page's P&L card.
+
+    The card is day-trade P&L: it sums the rows the day-trade ledger holds
+    whose symbol is unlocked. A locked ledger row (the manual refresh adopts
+    every domestic holding into the ledger, private ones included) and a
+    holding outside the ledger are listed but left out, and the note says
+    how much. When the ledger or the lock policy could not be read the card
+    has no number (kpi_available False, totals None), never 0. An order
+    waiting on a symbol not held yet is listed, not counted as held."""
+    def _value(row):
+        return _safe_float(row.get("current_price", 0), 0) * _safe_int(row.get("position_qty", 0), 0)
+
+    def _pnl(group):
+        return round(sum(_safe_float(row.get("pnl", 0), 0) for row in group), 2)
+
+    def _eval(group):
+        return round(sum(_value(row) for row in group), 2)
+
+    held = [row for row in rows if _safe_int(row.get("position_qty", 0), 0) > 0]
+    ledger = [row for row in held if row.get("in_ledger")]
+    counted = [row for row in ledger if row.get("lock_state") == "unlocked"]
+    locked = [row for row in ledger if row.get("lock_state") == "locked"]
+    lock_unknown = [row for row in ledger if row.get("lock_state") not in ("unlocked", "locked")]
+    outside = [row for row in held if row.get("broker_only")]
+    available = bool(ledger_read) and not lock_unknown
+    notes = []
+    if not ledger_read:
+        notes.append("단타 장부를 읽지 못해 단타 손익 합계는 확인 불가")
+    elif lock_unknown:
+        notes.append("잠금 상태를 읽지 못해 단타 손익 합계는 확인 불가")
+    if ledger_read and locked:
+        notes.append(f"잠금 종목 {len(locked)}개(평가손익 {_ks_won(_pnl(locked))})는 단타 손익 합계에서 제외")
+    if ledger_read and outside:
+        notes.append(f"장부 밖 국내 보유 {len(outside)}종목(평가 {_ks_won(_eval(outside))})은 단타 손익 합계에서 제외")
+    return {
+        "held_count": len(held),
+        "ledger_read": bool(ledger_read),
+        "kpi_available": available,
+        "kpi_count": len(counted) if available else None,
+        "kpi_pnl": _pnl(counted) if available else None,
+        "kpi_eval_amount": _eval(counted) if available else None,
+        "locked_count": len(locked),
+        "locked_pnl": _pnl(locked),
+        "locked_eval_amount": _eval(locked),
+        "lock_unknown_count": len(lock_unknown),
+        "outside_count": len(outside),
+        "outside_pnl": _pnl(outside),
+        "outside_eval_amount": _eval(outside),
+        "pending_only_count": len([row for row in rows if row.get("pending_only")]),
+        "kpi_note": " · ".join(notes),
+    }
+
+
+def _ks_positions_for_client(view, full=False):
+    """The list as the requesting screen can show it.
+
+    A screen built before 12-05 adds every row into its P&L card and counts
+    every row as a holding, so it gets only what the card should sum: the
+    unlocked rows the ledger holds (it never showed locked ones), or the
+    unlocked balance rows while the ledger is unreadable, which is all it
+    could know. Rows whose lock state is unknown stay, so a policy read
+    failure does not empty that screen. The current screen asks for
+    everything (positions_detail=full) and keeps locked rows, balance-only
+    rows and waiting orders out of the card itself."""
+    view = dict(view)
+    view["positions_detail"] = "full" if full else "ledger"
+    if full:
+        return view
+    ledger_read = (view.get("positions_summary") or {}).get("ledger_read", True)
+    view["active_positions"] = [
+        row for row in (view.get("active_positions") or [])
+        if not row.get("pending_only") and row.get("lock_state") != "locked"
+        and not (ledger_read and row.get("broker_only"))
+    ]
+    return view
+
+
+def _ks_positions_detail_full():
+    return str(wiz.request.query("positions_detail", "") or "").strip().lower() == "full"
+
+
+def _ks_positions_payload(engine, verify_broker=False, refresh_quotes=False, fresh=False):
+    """_ks_positions_view() behind a short per-account cache (the page polls every 5 s)."""
+    cache = _KS_SHARED["view"]
+    cache_key = f"{_ks_account_scope(engine)}:{int(bool(verify_broker))}:{int(bool(refresh_quotes))}"
+    cached = cache.get(cache_key)
+    if not fresh and isinstance(cached, dict) and \
+            _time.monotonic() - float(cached.get("ts", 0) or 0) < _ACTIVE_POSITIONS_CACHE_TTL_SEC:
+        return _copy.deepcopy(cached.get("payload", {}))
+    payload = _ks_positions_view(engine, verify_broker=verify_broker, refresh_quotes=refresh_quotes, fresh=fresh)
+    cache[cache_key] = {"ts": _time.monotonic(), "payload": _copy.deepcopy(payload)}
+    return payload
+
+
+def _ks_positions_unavailable(message, active_positions=None):
+    rows = list(active_positions or [])
+    notes = (message, "이전 조회값입니다" if rows else "보유 없음으로 판단하지 마세요")
+    return {
+        "active_positions": rows,
+        "positions_verified": False,
+        "positions_source": "previous" if rows else "unknown",
+        "positions_checked_at": "",
+        "positions_message": " · ".join(n for n in notes if n),
+        "positions_summary": _ks_positions_summary(rows, ledger_read=False),
+    }
 
 def _date_compact(value=""):
     return str(value or "").strip().replace("-", "")[:8]
@@ -482,17 +1058,25 @@ def bootstrap():
         budget_status = _merge_budget_with_worker_cache(budget_status, worker_status)
         budget_status = _normalize_budget_total_asset(budget_status)
         rec, price_cap = _stable_recommendation(service, engine, budget_status, seed, market=market, strategy_id="", symbol=symbol)
-        active_positions = _fast_active_positions_snapshot(market=market, refresh_quotes=False)
+        try:
+            positions_view = _ks_positions_payload(engine, verify_broker=False, refresh_quotes=False)
+        except Exception as e:
+            positions_view = _ks_positions_unavailable(f"보유 조회 실패 ({str(e)[:80]})")
+        positions_view = _ks_positions_for_client(positions_view, full=_ks_positions_detail_full())
+        active_positions = positions_view["active_positions"]
         defaults["seed"] = round(float(seed or defaults.get("seed", 0) or 0), 2)
         defaults["effective_seed"] = budget_status.get("effective_daytrade_seed", budget_status.get("live_order_seed", seed)) or seed
         selected_name = service.symbol_name(symbol)
         auto_enabled = engine.auto_enabled()
-        if (active_positions or []):
-            active = active_positions[0]
-            symbol = active.get("symbol", symbol)
-            market = active.get("market", market)
-            selected_name = active.get("name", selected_name)
-            strategy = active.get("strategy_id", strategy)
+        # Locked holdings are listed now, but the default selection stays a
+        # holding day trading manages, as when locked ones were left out.
+        active = next((row for row in active_positions
+                       if row.get("lock_state") == "unlocked" and _safe_int(row.get("position_qty", 0), 0) > 0), None)
+        if active:
+            symbol = active.get("symbol") or symbol
+            market = active.get("market") or market
+            selected_name = active.get("name") or selected_name
+            strategy = active.get("strategy_id") or strategy
         elif rec and rec.get("selected"):
             selected = rec.get("selected", {})
             symbol = selected.get("symbol", symbol)
@@ -515,6 +1099,12 @@ def bootstrap():
         strategy_options=service.strategy_options(),
         strategy_spec=service.strategy_spec(strategy),
         active_positions=active_positions,
+        positions_verified=positions_view["positions_verified"],
+        positions_source=positions_view["positions_source"],
+        positions_checked_at=positions_view["positions_checked_at"],
+        positions_message=positions_view["positions_message"],
+        positions_summary=positions_view["positions_summary"],
+        positions_detail=positions_view["positions_detail"],
         auto_enabled=auto_enabled,
         worker_status=worker_status,
         daily_loss=daily_loss,
@@ -524,13 +1114,16 @@ def bootstrap():
 
 
 def active_positions_snapshot():
-    market = wiz.request.query("market", "KS")
+    # KS page only: page.daytrade.us has its own holdings view.
     refresh_quotes = wiz.request.query("refresh_quotes", "true").lower() != "false"
     try:
-        active_positions = _fast_active_positions_snapshot(market=market, refresh_quotes=refresh_quotes)
+        # The 5 s poll cross-checks the ledger with the KIS domestic balance
+        # (cached 60 s per account, one call at a time).
+        positions_view = _ks_positions_payload(_engine(), verify_broker=True, refresh_quotes=refresh_quotes)
+        positions_view = _ks_positions_for_client(positions_view, full=_ks_positions_detail_full())
     except Exception as e:
         wiz.response.status(400, message=str(e))
-    wiz.response.status(200, active_positions=active_positions, market=str(market or "KS").upper())
+    wiz.response.status(200, market="KS", **positions_view)
 
 
 def recommend():
@@ -595,7 +1188,8 @@ def live_status():
     strategy = wiz.request.query("strategy", "vrev")
     seed = float(wiz.request.query("seed", "5000000"))
     force_refresh = wiz.request.query("force_refresh", "false").lower() == "true"
-    cache_key = f"{symbol}:{market}:{strategy}:{round(float(seed or 0), 2)}"
+    positions_full = _ks_positions_detail_full()
+    cache_key = f"{symbol}:{market}:{strategy}:{round(float(seed or 0), 2)}:{int(positions_full)}"
     cached_entry = _live_status_cache.get(cache_key)
     if force_refresh is False and isinstance(cached_entry, dict):
         cache_age = _time.monotonic() - float(cached_entry.get("ts", 0) or 0)
@@ -612,6 +1206,7 @@ def live_status():
     kis_status = {}
     worker_status = {}
     active_positions = []
+    positions_view = _ks_positions_for_client(_ks_positions_unavailable(""), full=positions_full)
     daily_loss = {}
     plan = None
     status = None
@@ -635,13 +1230,22 @@ def live_status():
             worker_status = (cached_entry or {}).get("payload", {}).get("worker_status", {}) if isinstance(cached_entry, dict) else {}
         budget_status = _merge_budget_with_worker_cache(budget_status, worker_status)
         budget_status = _normalize_budget_total_asset(budget_status)
+        if force_refresh:
+            # Keep the ledger sync the manual refresh always ran (both
+            # markets, unchanged). Its rows are no longer the list: they
+            # included the overseas balance (SMX, SOXL on the KS page).
+            try:
+                engine.active_positions(sync_broker=True, use_live_price=False)
+            except Exception:
+                pass
         try:
-            if force_refresh:
-                active_positions = engine.active_positions(sync_broker=True)
-            else:
-                active_positions = _fast_active_positions_snapshot(market=market, refresh_quotes=True)
-        except Exception:
-            active_positions = (cached_entry or {}).get("payload", {}).get("active_positions", []) if isinstance(cached_entry, dict) else []
+            positions_view = _ks_positions_payload(engine, verify_broker=True, refresh_quotes=not force_refresh,
+                                                   fresh=force_refresh)
+        except Exception as e:
+            previous = (cached_entry or {}).get("payload", {}) if isinstance(cached_entry, dict) else {}
+            positions_view = _ks_positions_unavailable(f"보유 조회 실패 ({str(e)[:80]})", previous.get("active_positions", []))
+        positions_view = _ks_positions_for_client(positions_view, full=positions_full)
+        active_positions = positions_view["active_positions"]
         try:
             daily_loss = engine.daily_loss_status(requested_seed=seed, use_live_price=force_refresh, use_cache_only=(force_refresh is False))
         except Exception:
@@ -748,6 +1352,12 @@ def live_status():
         "kis_status": kis_status,
         "auto_enabled": auto_enabled,
         "active_positions": active_positions,
+        "positions_verified": positions_view["positions_verified"],
+        "positions_source": positions_view["positions_source"],
+        "positions_checked_at": positions_view["positions_checked_at"],
+        "positions_message": positions_view["positions_message"],
+        "positions_summary": positions_view["positions_summary"],
+        "positions_detail": positions_view["positions_detail"],
         "daily_loss": daily_loss,
         "plan": plan,
         "max_affordable_per_share": max_affordable_per_share,
@@ -858,12 +1468,15 @@ def daily_log():
         target_date = _date_compact(date) or today
         
         # Use the more direct and likely optimized engine method
+        # KS only: the shared summary covers every market (SMX carry-overs
+        # and USD P&L sat in this journal).
         summary = engine.period_trade_summary(
             date_from=target_date,
             date_to=target_date,
             sync_broker=True,
             broker_lookback_days=_BROKER_SYNC_LOOKBACK_DAYS,
-            include_valuation=(target_date == today)
+            include_valuation=(target_date == today),
+            market="KS",
         )
 
         if isinstance(summary, dict):
@@ -902,7 +1515,7 @@ def period_summary():
     date_from = wiz.request.query("date_from", "")
     date_to = wiz.request.query("date_to", "")
     try:
-        result = _engine().period_trade_summary(date_from=date_from, date_to=date_to)
+        result = _engine().period_trade_summary(date_from=date_from, date_to=date_to, market="KS")
     except Exception as e:
         wiz.response.status(400, message=str(e))
     wiz.response.status(200, result=result)
