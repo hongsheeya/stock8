@@ -184,6 +184,11 @@ def _dashboard_cache_scope():
     return f"user:{user_id}" if user_id else "anon"
 
 
+def _dashboard_kis_key(scope, method_name, args=(), kwargs=None):
+    """Key of one KIS read in _DASHBOARD_SHARED["kis_last_good"]."""
+    return (scope, method_name, repr(tuple(args)), repr(sorted((kwargs or {}).items())))
+
+
 def _paper_account_issue(trading):
     """PAPER only: {"since", "reason"} while KIS says the mock account is not
     registered (kis_api records "모의투자 신청내역을 확인하세요"), else {}.
@@ -1175,11 +1180,13 @@ def _safe_engine_status(trading):
         }
 
 
-def _safe_active_cycles(trading):
+def _safe_active_cycles(trading, errors=None):
     try:
         return trading.engine.get_active_cycles() or []
     except Exception as e:
         _log("warning", f"get_active_cycles failed: {e}")
+        if errors is not None:
+            errors.append("무한매수 사이클")
         return []
 
 
@@ -1451,12 +1458,14 @@ def _safe_recent_logs(trading, dump=20):
         return []
 
 
-def _safe_watchlist_info(trading):
+def _safe_watchlist_info(trading, errors=None):
     try:
         watchlist_db = trading.db("etf_watchlist")
         return watchlist_db.rows(is_active=True, orderby="created", order="ASC", page=1, dump=200) or []
     except Exception as e:
         _log("warning", f"watchlist load failed: {e}")
+        if errors is not None:
+            errors.append("무한매수 관심종목")
         return []
 
 
@@ -1749,6 +1758,513 @@ def _generate_mock_cycle_detail(cycle_id):
     }
 
 
+# --------------------------------------------------------------- holdings
+# 12-05: the overview listed every broker holding except SOXL/TQQQ under
+# 단타 보유. PAPER trend-hold QLD/SSO and other infinite-buy cycle symbols
+# showed up there, and a cycle symbol's unrealized P&L was counted twice (cycle
+# card + day-trade summary). Each broker holding now has exactly one owner,
+# decided by where it is booked, never by its name.
+_HOLDING_OWNER_LABELS = {
+    "infinite_buy": "무한매수",
+    "trend_hold": "추세보유",
+    "daytrade": "단타",
+    "locked": "편입·잠금",
+    "unclassified": "미분류·수동",
+}
+_HOLDING_US_MARKETS = ("US", "NAS", "NASD", "NASDAQ", "NYS", "NYSE", "AMS", "AMEX", "ARCA", "BATS")
+_HOLDING_KS_MARKETS = ("KS", "KQ", "KR", "KRX", "NXT")
+
+
+def _holding_market(market="", symbol=""):
+    """Market key "US" or "KS", as daytrade_engine._market_key decides it."""
+    hint = str(market or "").upper().strip()
+    if hint in _HOLDING_US_MARKETS:
+        return "US"
+    if hint in _HOLDING_KS_MARKETS:
+        return "KS"
+    sym = str(symbol or "").strip().upper()
+    if re.fullmatch(r"[0-9][A-Z0-9]{5}", sym):
+        return "KS"
+    if sym and sym.replace(".", "").isalpha() and len(sym) <= 8:
+        return "US"
+    return "KS"
+
+
+def _holding_owner_sets(trading, cycle_rows, watchlist_rows, firegate_symbols=(), read_errors=()):
+    """US symbols owned by infinite buy and by the PAPER trend hold.
+
+    The sources the day-trade engine reserves (daytrade_engine
+    _infinite_buy_symbols: cycles ACTIVE/HOLDING/PAUSED/PENDING_EXTENSION and
+    struct.us_trend_hold_reserved_symbols()) plus FireGate's infinite-buy
+    portfolios and the infinite-buy watchlist (both per user). The trend hold
+    is PAPER only and trades its policy owner's account, so it owns nothing in
+    anyone else's. "errors" names the sources that could not be read:
+    ownership is then unverified, not empty."""
+    errors = list(read_errors or [])
+    cycle = {_normalize_symbol((row or {}).get("symbol")) for row in (cycle_rows or [])}
+    cycle |= {_normalize_symbol(symbol) for symbol in (firegate_symbols or [])}
+    watchlist = {_normalize_symbol((row or {}).get("symbol")) for row in (watchlist_rows or [])}
+    trend = set()
+    reader = getattr(trading, "us_trend_hold_reserved_symbols", None)
+    policy_reader = getattr(trading, "us_trend_hold_policy_read", None)
+    if _PAPER_MODE and callable(reader) and callable(policy_reader):
+        try:
+            owner = str((policy_reader() or {}).get("owner_user_id", "") or "").strip()
+            if owner and owner == _session_user_id():
+                trend = {_normalize_symbol(symbol) for symbol in (reader() or ())}
+        except Exception as e:
+            _log("warning", f"trend hold symbols failed: {e}")
+            errors.append("추세보유 장부")
+    return {
+        "cycle": cycle - {""},
+        "watchlist": watchlist - {""},
+        "trend": trend - {""},
+        "errors": errors,
+    }
+
+
+def _holding_lock_state(trading):
+    """This account's per-symbol automation locks, read once per build.
+
+    Same rule as order_policy.assert_order: a symbol is locked unless its
+    entry is False, and with no entry LIVE is locked and PAPER is not. A
+    locked symbol is never traded by the day-trade engine, so its ledger
+    rows (LIVE broker sync adopts personal holdings into the ledger) are not
+    day trades. "error" is set when the policy could not be read: the lock
+    state is then unknown, never "unlocked"."""
+    default_locked = not _PAPER_MODE
+    try:
+        state = trading.order_policy.read() or {}
+        symbols = state.get("symbols") if isinstance(state, dict) else None
+        if not isinstance(symbols, dict):
+            raise RuntimeError("종목 잠금 데이터 오류")
+        return {
+            "symbols": {_normalize_symbol(k): v for k, v in symbols.items()},
+            "default_locked": default_locked,
+            "error": "",
+        }
+    except Exception as e:
+        _log("warning", f"order policy read failed: {e}")
+        return {"symbols": {}, "default_locked": default_locked, "error": "종목 잠금 상태"}
+
+
+def _daytrade_ledger_rows(trading, force_refresh=False):
+    """Day-trade ledger rows with a quantity, and why the ledger is unknown.
+
+    The state read answers [] both for "nothing held" and for "could not look"
+    (PAPER hides the shared file from a request whose admin check failed, and
+    that answer is cached for 60 s; an unreadable file reads as {}). Only the
+    first may be shown as no day-trade holdings; the second returns a message.
+    No broker call here: the overview has already read both balances. A forced
+    refresh still runs the engine's broker sync first, as it did before."""
+    engine = getattr(trading, "daytrade_engine", None)
+    if engine is None:
+        return [], "단타 엔진을 불러오지 못했습니다"
+    try:
+        rows = engine.active_positions(sync_broker=bool(force_refresh), use_live_price=False) or []
+    except Exception:
+        try:
+            rows = engine.active_positions_from_state() or []
+        except Exception as e:
+            return [], f"단타 장부를 읽지 못했습니다 ({str(e)[:80]})"
+    if rows:
+        return list(rows), ""
+    try:
+        visible = bool(engine._daytrade_state_visible())
+    except Exception:
+        visible = False
+    if not visible:
+        try:
+            admin = bool(trading._current_user_is_admin())
+        except Exception:
+            admin = True
+        if admin:
+            return [], "단타 장부 접근 확인이 지연되었습니다"
+        # PAPER day trading is admin-only: this user has no day-trade ledger.
+        return [], ""
+    try:
+        state_map = engine._load_state_map() or {}
+    except Exception as e:
+        return [], f"단타 장부를 읽지 못했습니다 ({str(e)[:80]})"
+    if state_map:
+        return [], ""
+    try:
+        fs = engine._fs()
+        path = engine._state_path()
+        text = fs.read.text(path, default="") if fs.exists(path) else ""
+    except Exception:
+        text = None
+    if text is None or len(str(text).strip()) > 2:
+        return [], "단타 장부 파일을 읽지 못했습니다"
+    return [], ""
+
+
+_HOLDINGS_SECOND_READ_TIMEOUT_SEC = 8.0
+
+
+def _holdings_second_read(broker, read_us=False, read_ks=False, store=None, scope=""):
+    """One slower read of a balance the short overview read could not get.
+
+    Until 12-05 the day-trade rows came from active_positions(), which read
+    both balances again with the broker defaults on every build. That read
+    is what warmed the PAPER GET cache for the next build: the overview's
+    2.6 s deadline cannot fit three overseas exchange calls behind the 1.1 s
+    PAPER gateway. It now runs only when the short read failed (one attempt,
+    8 s, as the US day-trade page reads it). Its rows decide owners; this
+    build's totals keep the short read. A success is also kept in store
+    (_DASHBOARD_SHARED["kis_last_good"]) under the short read's own key, so
+    the next build uses it even when its short read fails again (LIVE has
+    no GET cache to warm). Returns {market: rows or None}."""
+    result = {}
+    for market, wanted, method in (("US", read_us, "get_balance"), ("KS", read_ks, "get_domestic_balance")):
+        if not wanted:
+            continue
+        try:
+            options = getattr(broker, "request_options", None)
+            if callable(options):
+                with options(timeout=_HOLDINGS_SECOND_READ_TIMEOUT_SEC, retries=0):
+                    answer = getattr(broker, method)()
+            else:
+                answer = getattr(broker, method)()
+            rows = (answer or {}).get("holdings") if isinstance(answer, dict) else None
+            result[market] = [dict(row or {}) for row in rows] if isinstance(rows, list) else None
+            if result[market] is not None and store is not None:
+                store[_dashboard_kis_key(scope, method)] = (time.monotonic(), copy.deepcopy(answer))
+        except Exception as e:
+            _log("warning", f"holdings second read {method} failed: {e}")
+            result[market] = None
+    return result
+
+
+def _holding_values(row, market, fx, ledger=False):
+    """qty, avg, price, eval, cost and P&L of one holding in its own currency."""
+    row = row or {}
+    qty = int(_safe_float(row.get("position_qty" if ledger else "qty", row.get("qty", 0)), 0))
+    avg = _safe_float(row.get("avg_price", 0), 0)
+    price = _safe_float(row.get("current_price", 0), 0)
+    if ledger:
+        eval_amount = (price if price > 0 else avg) * qty
+        cost = avg * qty
+        pnl = _safe_float(row.get("pnl", 0), 0) if price > 0 else 0.0
+    else:
+        eval_amount = _safe_float(row.get("eval_amount", 0), 0)
+        purchase = _safe_float(row.get("purchase_amount", 0), 0)
+        profit = _safe_float(row.get("profit_loss", 0), 0)
+        if qty > 0 and eval_amount > 0 and price <= 0:
+            price = eval_amount / qty
+        if eval_amount <= 0 and price > 0:
+            eval_amount = price * qty
+        cost = purchase if purchase > 0 else avg * qty
+        if cost <= 0 and eval_amount > 0 and abs(profit) > 1e-9:
+            cost = max(0.0, eval_amount - profit)
+        if qty > 0 and purchase > 0:
+            avg = purchase / qty
+        if price <= 0:
+            price = avg
+        pnl = profit if abs(profit) > 1e-9 else ((price - avg) * qty if avg > 0 and price > 0 else 0.0)
+    multiplier = (fx if fx > 0 else 0.0) if market == "US" else 1.0
+    pct = ((price - avg) / avg * 100) if avg > 0 and price > 0 else _safe_float(row.get("pnl_pct", row.get("profit_rate", 0)), 0)
+    return {
+        "qty": qty,
+        "avg_price": round(avg, 4),
+        "current_price": round(price, 4),
+        "eval_amount_krw": round(eval_amount * multiplier, 2),
+        "cost_amount_krw": round(cost * multiplier, 2),
+        "pnl_krw": round(pnl * multiplier, 2),
+        "pnl_pct": round(pct, 2),
+    }
+
+
+def _split_holdings_by_owner(us_rows, ks_rows, ledger_rows, ledger_error, owners, fx,
+                             shown_cycle_symbols=(), portfolio_value_krw=0.0, stale=None, retried=(),
+                             locks=None):
+    """Assign every broker holding to exactly one owner.
+
+    us_rows / ks_rows are the holdings the overview read (US already
+    live-priced), or None when that balance could not be read. The broker says
+    what is held and what it is worth, so the owners add up to the stock value
+    the totals use; the ledgers only say who owns it, in this order:
+      infinite buy  SOXL (always reserved, as the engine reserves it), open
+                    cycle or FireGate infinite-buy portfolio, US
+      trend hold    PAPER us_trend_hold policy/ledger ETF, US
+      locked        day-trade ledger row of a locked symbol (_holding_lock_state)
+      day trade     day-trade ledger (live_state.json) quantity
+      infinite buy  infinite-buy watchlist symbol the day-trade ledger lacks
+      unclassified  none of these: manual or unmanaged shares
+    A failed read is reported as unknown, never as "no holdings" or 0.
+    retried: markets whose rows come from _holdings_second_read(), so the
+    totals (from the failed short read) do not include them yet.
+    locks: _holding_lock_state(); None or an error means the lock state is
+    unknown and ledger rows stay day trades marked unverified."""
+    owners = owners or {}
+    retried = set(retried or ())
+    cycle_symbols = set(owners.get("cycle") or ())
+    trend_symbols = set(owners.get("trend") or ())
+    watch_symbols = set(owners.get("watchlist") or ())
+    owner_errors = list(owners.get("errors") or [])
+    shown = {_normalize_symbol(s) for s in (shown_cycle_symbols or ())}
+    stale = stale or {}
+    broker = {"US": us_rows, "KS": ks_rows}
+    fx_known = fx > 0
+    locks = locks if isinstance(locks, dict) else {"error": "종목 잠금 상태"}
+    lock_error = str(locks.get("error", "") or "")
+    lock_symbols = dict(locks.get("symbols") or {})
+    default_locked = bool(locks.get("default_locked", not _PAPER_MODE))
+    lock_unknown = []
+
+    def locked_of(symbol):
+        """True locked, False unlocked, None unknown."""
+        if lock_error:
+            return None
+        return lock_symbols.get(symbol, default_locked) is not False
+
+    ledger = {}
+    for row in ledger_rows or []:
+        symbol = _normalize_symbol((row or {}).get("symbol", ""))
+        if not symbol or int(_safe_float((row or {}).get("position_qty", 0), 0)) <= 0:
+            continue
+        ledger[(symbol, _holding_market((row or {}).get("market", ""), symbol))] = row
+
+    def reserved(symbol, market):
+        if market != "US":
+            return ""
+        # SOXL is infinite-buy only (daytrade_engine._infinite_buy_symbols,
+        # order_policy blocks every day-trade order), with or without a cycle.
+        if symbol == "SOXL" or symbol in cycle_symbols:
+            return "infinite_buy"
+        if symbol in trend_symbols:
+            return "trend_hold"
+        return ""
+
+    rows = []
+    seen = set()
+    for market in ("KS", "US"):
+        held = broker[market]
+        if held is None:
+            continue
+        for item in held:
+            item = item or {}
+            symbol = _normalize_symbol(item.get("symbol", ""))
+            if not symbol or int(_safe_float(item.get("qty", 0), 0)) <= 0:
+                continue
+            key = (symbol, market)
+            if key in seen:
+                continue
+            seen.add(key)
+            book = ledger.get(key)
+            notes = []
+            owner_verified = True
+            owner = reserved(symbol, market)
+            if owner:
+                if book is not None:
+                    notes.append(f"단타 장부에도 {int(_safe_float(book.get('position_qty', 0), 0))}주 · 확인 필요")
+            elif book is not None:
+                locked = locked_of(symbol)
+                if locked:
+                    owner = "locked"
+                    notes.append(f"단타 장부 편입 {int(_safe_float(book.get('position_qty', 0), 0))}주 · 잠금(자동매매 제외)")
+                else:
+                    owner = "daytrade"
+                    if locked is None:
+                        owner_verified = False
+                        lock_unknown.append(symbol)
+                        notes.append("잠금 상태 확인 불가")
+                    if market == "US" and symbol in watch_symbols:
+                        notes.append("무한매수 관심종목")
+            elif market == "US" and symbol in watch_symbols:
+                owner = "infinite_buy"
+            elif ledger_error:
+                # Unknown owner stays visible where it was, marked unverified.
+                owner = "daytrade"
+                owner_verified = False
+                notes.append("단타 장부 확인 불가 · 단타 여부 미확인")
+            else:
+                owner = "unclassified"
+            if market == "US" and owner_errors and owner not in ("infinite_buy", "trend_hold"):
+                owner_verified = False
+                notes.append("무한매수·추세보유 소속 확인 불가")
+            values = _holding_values(item, market, fx)
+            row = {
+                "symbol": symbol,
+                "market": str(item.get("market", "") or market).upper() if market == "KS" else "US",
+                "name": str(item.get("name", "") or (book or {}).get("name", "") or symbol),
+                "strategy_id": str((book or {}).get("strategy_id", "") or "") if owner == "daytrade" else "",
+                "strategy_name": str((book or {}).get("strategy_name", "") or "") if owner == "daytrade" else _HOLDING_OWNER_LABELS[owner],
+                **values,
+                "broker_qty": values["qty"],
+                "ledger_qty": int(_safe_float((book or {}).get("position_qty", 0), 0)) if book is not None else 0,
+                "opened_at": str((book or {}).get("opened_at", "") or ""),
+                "updated_at": str((book or {}).get("updated_at", "") or ""),
+                "source": "ledger+broker" if book is not None else "broker",
+                "owner": owner,
+                "owner_label": _HOLDING_OWNER_LABELS[owner],
+                "owner_verified": owner_verified,
+                "counted": True,
+            }
+            if owner == "daytrade" and book is not None and row["ledger_qty"] != values["qty"]:
+                notes.append(f"장부 {row['ledger_qty']}주 · KIS {values['qty']}주")
+            if owner == "infinite_buy" and symbol not in shown:
+                notes.append("진행 사이클 없음" if symbol not in cycle_symbols else "사이클 표시 범위 밖")
+            if market == "US" and not fx_known:
+                notes.append("환율 확인 불가")
+            row["note"] = " · ".join(n for n in notes if n)
+            rows.append(row)
+
+    # Day-trade ledger rows the balance did not list.
+    for (symbol, market), book in ledger.items():
+        if (symbol, market) in seen or reserved(symbol, market):
+            continue
+        values = _holding_values(book, market, fx, ledger=True)
+        known = broker[market] is not None
+        notes = ["KIS 잔고에 없음 · 장부 확인 필요" if known else "KIS 잔고 조회 실패 · 장부 기준"]
+        locked = locked_of(symbol)
+        owner = "locked" if locked else "daytrade"
+        if locked:
+            notes.insert(0, f"단타 장부 편입 {values['qty']}주 · 잠금(자동매매 제외)")
+        elif locked is None:
+            lock_unknown.append(symbol)
+            notes.append("잠금 상태 확인 불가")
+        if market == "US" and not fx_known:
+            notes.append("환율 확인 불가")
+        rows.append({
+            "symbol": symbol,
+            "market": str(book.get("market", "") or market).upper() if market == "KS" else "US",
+            "name": str(book.get("name", "") or symbol),
+            "strategy_id": str(book.get("strategy_id", "") or "") if owner == "daytrade" else "",
+            "strategy_name": str(book.get("strategy_name", "") or "") if owner == "daytrade" else _HOLDING_OWNER_LABELS[owner],
+            **values,
+            "broker_qty": 0 if known else None,
+            "ledger_qty": values["qty"],
+            "opened_at": str(book.get("opened_at", "") or ""),
+            "updated_at": str(book.get("updated_at", "") or ""),
+            "source": "ledger",
+            "owner": owner,
+            "owner_label": _HOLDING_OWNER_LABELS[owner],
+            "owner_verified": not ledger_error and locked is not None,
+            # A known balance without the shares wins: not counted in totals.
+            # An unknown balance leaves the ledger as the only answer.
+            "counted": not known,
+            "note": " · ".join(notes),
+        })
+
+    groups = {}
+    for key, label in _HOLDING_OWNER_LABELS.items():
+        groups[key] = {"label": label, "count": 0, "eval_amount_krw": 0.0, "cost_amount_krw": 0.0, "pnl_krw": 0.0}
+    broker_eval = 0.0
+    for row in rows:
+        if not row["counted"]:
+            continue
+        group = groups[row["owner"]]
+        group["count"] += 1
+        group["eval_amount_krw"] += row["eval_amount_krw"]
+        group["cost_amount_krw"] += row["cost_amount_krw"]
+        group["pnl_krw"] += row["pnl_krw"]
+        if row["source"] != "ledger":
+            broker_eval += row["eval_amount_krw"]
+    for group in groups.values():
+        for field in ("eval_amount_krw", "cost_amount_krw", "pnl_krw"):
+            group[field] = round(group[field], 2)
+
+    messages = []
+    for market, label in (("KS", "국장"), ("US", "미장")):
+        if broker[market] is None:
+            messages.append(f"{label} 잔고 조회 실패 · 확인 불가")
+        elif market in retried:
+            messages.append(f"{label} 잔고 재조회값으로 분류 · 이번 총자산에는 미반영(다음 갱신 때 반영)")
+        elif stale.get(market) is not None:
+            messages.append(f"{label} 잔고 {int(stale[market])}초 전 확인값")
+    if ledger_error:
+        messages.append(f"{ledger_error} · 단타 여부 확인 불가")
+    if owner_errors:
+        messages.append(f"{', '.join(owner_errors)} 조회 실패 · 소속 확인 불가")
+    if lock_unknown:
+        messages.append(f"{lock_error or '종목 잠금 상태'} 조회 실패 · 단타 여부 확인 불가")
+    if not fx_known and any(r["market"] == "US" for r in rows):
+        messages.append("환율 확인 불가 · 미장 평가액 미확인")
+    brokers_known = broker["US"] is not None and broker["KS"] is not None
+    gap = round(float(portfolio_value_krw or 0) - broker_eval, 0)
+    reconciled = (brokers_known and fx_known and not retried
+                  and abs(gap) <= max(100.0, abs(float(portfolio_value_krw or 0)) * 0.001))
+    if brokers_known and fx_known and not retried and not reconciled:
+        messages.append(f"분류 합계와 주식 평가액 차이 ₩{gap:,.0f}")
+    verified = brokers_known and fx_known and not ledger_error and not owner_errors and not lock_unknown
+
+    daytrade_rows = [r for r in rows if r["owner"] == "daytrade"]
+    other_rows = [r for r in rows if r["owner"] in ("trend_hold", "locked", "unclassified")
+                  or (r["owner"] == "infinite_buy" and r["symbol"] not in shown)]
+    sort_key = lambda r: (0 if _holding_market(r["market"], r["symbol"]) == "KS" else 1, r["symbol"])
+    daytrade_rows.sort(key=sort_key)
+    other_rows.sort(key=lambda r: (list(_HOLDING_OWNER_LABELS).index(r["owner"]),) + sort_key(r))
+
+    daytrade_markets = {_holding_market(r["market"], r["symbol"]) for r in daytrade_rows}
+    daytrade_verified = (not ledger_error
+                         and all(broker[m] is not None for m in daytrade_markets)
+                         and all(r["owner_verified"] for r in daytrade_rows)
+                         and (fx_known or "US" not in daytrade_markets))
+    daytrade_notes = []
+    if ledger_error:
+        daytrade_notes.append(f"{ledger_error} · 보유 없음으로 판단하지 마세요")
+    for market, label in (("KS", "국장"), ("US", "미장")):
+        if market in daytrade_markets and broker[market] is None:
+            daytrade_notes.append(f"{label} 잔고 조회 실패 · 장부 기준")
+    if "US" in daytrade_markets and not fx_known:
+        daytrade_notes.append("환율 확인 불가 · 미장 평가액 미확인")
+    if lock_unknown:
+        daytrade_notes.append(f"잠금 상태 확인 불가 {len(lock_unknown)}종목 · 단타 여부 미확인")
+    unconfirmed = sum(1 for r in daytrade_rows if not r["counted"])
+    if unconfirmed:
+        daytrade_notes.append(f"KIS 잔고에 없는 장부 {unconfirmed}종목 · 합계 제외")
+    locked_count = sum(1 for r in rows if r["owner"] == "locked")
+    daytrade_group = groups["daytrade"]
+    other_counted = [r for r in other_rows if r["counted"]]
+
+    def source_of(market):
+        if broker[market] is None:
+            return "unknown"
+        if market in retried:
+            return "second_read"
+        return "stale" if stale.get(market) is not None else "broker"
+
+    return {
+        "daytrade_positions": daytrade_rows,
+        "daytrade_summary": {
+            "count": daytrade_group["count"],
+            "eval_amount_krw": daytrade_group["eval_amount_krw"],
+            "cost_amount_krw": daytrade_group["cost_amount_krw"],
+            "pnl_krw": daytrade_group["pnl_krw"],
+            "unconfirmed_count": unconfirmed,
+            # Ledger rows of locked symbols, listed with the other holdings.
+            "locked_count": locked_count,
+            "verified": daytrade_verified,
+            "message": " · ".join(daytrade_notes),
+        },
+        "other_holdings": other_rows,
+        "other_summary": {
+            "count": len(other_counted),
+            "eval_amount_krw": round(sum(r["eval_amount_krw"] for r in other_counted), 2),
+            "cost_amount_krw": round(sum(r["cost_amount_krw"] for r in other_counted), 2),
+            "pnl_krw": round(sum(r["pnl_krw"] for r in other_counted), 2),
+            "verified": verified,
+        },
+        "breakdown": {
+            "groups": groups,
+            "broker_eval_krw": round(broker_eval, 2),
+            "portfolio_value_krw": round(float(portfolio_value_krw or 0), 0),
+            "gap_krw": gap if brokers_known else None,
+            "reconciled": reconciled,
+            "verified": verified,
+            "sources": {
+                "KS": source_of("KS"),
+                "US": source_of("US"),
+                "ledger": "unknown" if ledger_error else "ok",
+                "owners": "partial" if owner_errors else "ok",
+                "locks": "unknown" if lock_unknown else "ok",
+            },
+            "message": " · ".join(messages),
+        },
+    }
+
+
 def _build_overview_payload(force_refresh=False):
     # Per-step wall time (ms), returned to the dashboard's admin details.
     timings = {}
@@ -1795,6 +2311,10 @@ def _build_overview_payload(force_refresh=False):
     krw_orderable_gap = 0
     holdings_data = []
     domestic_holdings_data = []
+    # Whether each holdings list is the broker's answer; [] is "none held"
+    # only when it is (a failed read leaves the flag False).
+    us_holdings_read = False
+    ks_holdings_read = False
     domestic_withdrawable_krw = 0
     portfolio_value = 0
     overseas_portfolio_value_source = "none"
@@ -1830,7 +2350,7 @@ def _build_overview_payload(force_refresh=False):
             scope = _dashboard_cache_scope()
 
             def _dashboard_kis_call(method_name, *args, **kwargs):
-                key = (scope, method_name, repr(args), repr(sorted(kwargs.items())))
+                key = _dashboard_kis_key(scope, method_name, args, kwargs)
 
                 def read():
                     with kis.request_options(timeout=3.0 if force_refresh else 2.6, retries=0):
@@ -1881,6 +2401,7 @@ def _build_overview_payload(force_refresh=False):
             try:
                 domestic_balance = _dashboard_kis_call("get_domestic_balance")
                 domestic_holdings_data = domestic_balance.get("holdings", []) or []
+                ks_holdings_read = isinstance(domestic_balance.get("holdings"), list)
                 domestic_withdrawable_krw = float(domestic_balance.get("withdrawable_krw", 0) or 0)
                 if domestic_withdrawable_krw > krw_balance:
                     krw_balance = domestic_withdrawable_krw
@@ -1955,6 +2476,7 @@ def _build_overview_payload(force_refresh=False):
             if balance:
                 mark("before_us_prices")
                 holdings_data = _apply_live_us_prices_to_holdings(trading, balance.get("holdings", []), refresh=force_refresh)
+                us_holdings_read = isinstance(balance.get("holdings"), list)
                 mark("us_live_prices")
                 try:
                     usd_cash_balance = float(balance.get("cash_balance", 0) or 0)
@@ -2045,7 +2567,10 @@ def _build_overview_payload(force_refresh=False):
         "message": "백그라운드 워커에서 동기화",
     }
     mark("balances_and_status")
-    cycles = _safe_active_cycles(trading)
+    owner_read_errors = []
+    cycles = _safe_active_cycles(trading, errors=owner_read_errors)
+    # Ownership uses every open cycle, also those the FireGate scope hides.
+    owner_cycle_rows = list(cycles)
     if len(authoritative_symbols) > 0:
         cycles = _filter_rows_by_symbols(cycles, authoritative_symbols)
         engine_status = _scoped_engine_status(engine_status, cycles)
@@ -2175,7 +2700,8 @@ def _build_overview_payload(force_refresh=False):
             log["created"] = _to_kst_string(log["created"])
         log["message"] = _sanitize_user_log_message(log.get("message", ""))
 
-    watchlist_items = _safe_watchlist_info(trading)
+    watchlist_items = _safe_watchlist_info(trading, errors=owner_read_errors)
+    owner_watchlist_rows = list(watchlist_items)
     if len(authoritative_symbols) > 0:
         watchlist_items = _filter_rows_by_symbols(watchlist_items, authoritative_symbols)
     watchlist_info = []
@@ -2203,62 +2729,48 @@ def _build_overview_payload(force_refresh=False):
         "active_targets": active_target_count,
     })
 
-    daytrade_positions = []
-    daytrade_position_summary = {"count": 0, "eval_amount_krw": 0.0, "cost_amount_krw": 0.0, "pnl_krw": 0.0}
     mark("logs_watchlist")
-    try:
-        positions = trading.daytrade_engine.active_positions(sync_broker=bool(force_refresh)) or []
-    except Exception:
-        try:
-            positions = trading.daytrade_engine.active_positions_from_state() or []
-        except Exception:
-            positions = []
+    # Broker holdings already read above, split by owner. The ledger read
+    # replaces active_positions(use_live_price=True), which read both
+    # balances again and quoted every ledger symbol on every build; a balance
+    # is now read again only when the short read above failed.
+    ledger_rows, ledger_error = _daytrade_ledger_rows(trading, force_refresh=force_refresh)
+    mark("daytrade_ledger")
+    owners = _holding_owner_sets(trading, owner_cycle_rows, owner_watchlist_rows,
+                                 firegate_symbols=authoritative_symbols, read_errors=owner_read_errors)
     fx_rate = exchange_rate if exchange_rate > 0 else fx
-    for row in positions:
-        market = str(row.get("market", "KS") or "KS").upper()
-        symbol = _normalize_symbol(row.get("symbol", ""))
-        if market == "US" and symbol in ("SOXL", "TQQQ"):
-            continue
-        qty = int(float(row.get("position_qty", row.get("qty", 0)) or 0))
-        if qty <= 0:
-            continue
-        avg_price = float(row.get("avg_price", 0) or 0)
-        current_price = float(row.get("current_price", 0) or 0)
-        eval_amount = float(row.get("eval_amount", 0) or 0)
-        if eval_amount <= 0:
-            eval_amount = current_price * qty if current_price > 0 else avg_price * qty
-        pnl_amount = float(row.get("pnl", 0) or 0)
-        cost_amount = float(row.get("cost_amount", 0) or 0)
-        if cost_amount <= 0:
-            cost_amount = avg_price * qty
-        if cost_amount <= 0 and eval_amount > 0:
-            cost_amount = max(0.0, eval_amount - pnl_amount)
-        multiplier = fx_rate if market == "US" and fx_rate > 0 else 1.0
-        eval_amount_krw = round(eval_amount * multiplier, 2)
-        cost_amount_krw = round(cost_amount * multiplier, 2)
-        pnl_krw = round(pnl_amount * multiplier, 2)
-        daytrade_positions.append({
-            "symbol": symbol or row.get("symbol", ""),
-            "market": market,
-            "name": row.get("name", ""),
-            "strategy_id": row.get("strategy_id", ""),
-            "strategy_name": row.get("strategy_name", ""),
-            "qty": qty,
-            "avg_price": round(avg_price, 4),
-            "current_price": round(current_price, 4),
-            "eval_amount_krw": eval_amount_krw,
-            "cost_amount_krw": cost_amount_krw,
-            "pnl_krw": pnl_krw,
-            "pnl_pct": round(float(row.get("pnl_pct", 0) or 0), 2),
-            "opened_at": row.get("opened_at", ""),
-            "updated_at": row.get("updated_at", ""),
-            "source": row.get("source", ""),
-        })
-        daytrade_position_summary["count"] += 1
-        daytrade_position_summary["eval_amount_krw"] += eval_amount_krw
-        daytrade_position_summary["cost_amount_krw"] += cost_amount_krw
-        daytrade_position_summary["pnl_krw"] += pnl_krw
-    daytrade_positions.sort(key=lambda item: (0 if item.get("market") == "KS" else 1, item.get("symbol", "")))
+    us_owner_rows = holdings_data if (api_connected and us_holdings_read) else None
+    ks_owner_rows = domestic_holdings_data if (api_connected and ks_holdings_read) else None
+    # One policy read per build, only when there are ledger rows to judge.
+    holding_locks = (_holding_lock_state(trading) if ledger_rows
+                     else {"symbols": {}, "default_locked": not _PAPER_MODE, "error": ""})
+    second_read = {}
+    if api_connected and (us_owner_rows is None or ks_owner_rows is None):
+        second_read = _holdings_second_read(getattr(trading, "broker_api", None) or trading.kis_api,
+                                            read_us=us_owner_rows is None, read_ks=ks_owner_rows is None,
+                                            store=_DASHBOARD_SHARED.setdefault("kis_last_good", {}),
+                                            scope=_dashboard_cache_scope())
+        mark("holdings_second_read")
+        if us_owner_rows is None:
+            us_owner_rows = second_read.get("US")
+        if ks_owner_rows is None:
+            ks_owner_rows = second_read.get("KS")
+    holding_split = _split_holdings_by_owner(
+        us_owner_rows,
+        ks_owner_rows,
+        ledger_rows,
+        ledger_error,
+        owners,
+        fx_rate,
+        shown_cycle_symbols=[cycle.get("symbol", "") for cycle in cycles],
+        portfolio_value_krw=portfolio_value_krw,
+        stale={"US": timings.get("stale.get_balance"), "KS": timings.get("stale.get_domestic_balance")},
+        retried=[market for market, rows in second_read.items() if rows is not None],
+        locks=holding_locks,
+    )
+    daytrade_positions = holding_split["daytrade_positions"]
+    daytrade_position_summary = holding_split["daytrade_summary"]
+    mark("holding_split")
 
     return {
         "setup_required": False,
@@ -2313,11 +2825,26 @@ def _build_overview_payload(force_refresh=False):
         "holdings": holdings,
         "daytrade_positions": daytrade_positions,
         "timings_ms": timings,
+        # Day trades only (ledger-owned holdings). verified=False: the ledger
+        # or a balance was not read; the count is then not a confirmed total.
         "daytrade_position_summary": {
             "count": int(daytrade_position_summary.get("count", 0) or 0),
             "eval_amount_krw": round(float(daytrade_position_summary.get("eval_amount_krw", 0) or 0), 2),
+            "cost_amount_krw": round(float(daytrade_position_summary.get("cost_amount_krw", 0) or 0), 2),
             "pnl_krw": round(float(daytrade_position_summary.get("pnl_krw", 0) or 0), 2),
+            "unconfirmed_count": int(daytrade_position_summary.get("unconfirmed_count", 0) or 0),
+            "locked_count": int(daytrade_position_summary.get("locked_count", 0) or 0),
+            "verified": daytrade_position_summary.get("verified") is True,
+            "message": str(daytrade_position_summary.get("message", "") or ""),
         },
+        # Trend hold, locked ledger rows (편입·잠금), unclassified/manual, and
+        # infinite-buy shares without a cycle row on the dashboard; never
+        # counted as day trades.
+        "other_holdings": holding_split["other_holdings"],
+        "other_holdings_summary": holding_split["other_summary"],
+        # Per-owner totals of the broker holdings, checked against the stock
+        # value the account totals use.
+        "holding_breakdown": holding_split["breakdown"],
         "recent_logs": recent_logs,
         "watchlist_info": watchlist_info,
         "fire_gate_bridge": fire_gate_bridge,
