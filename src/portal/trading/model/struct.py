@@ -147,6 +147,32 @@ _COIN_ERROR_ALERT_AFTER = 3
 _USTH_POLICY_KEY = "us_trend_hold_policy_v1"
 _USTH_WORKER_KEY = "_stock8_paper_us_trend_hold_worker"
 _USTH_WORKER_LOCK = _sys.__dict__.setdefault("_stock8_paper_us_trend_hold_worker_lock", threading.Lock())
+# 12-07 worker watchdog (worker_watchdog.py decides; one thread per process).
+_WATCHDOG_KEY = "_stock8_worker_watchdog"
+_WATCHDOG_LOCK = _sys.__dict__.setdefault("_stock8_worker_watchdog_lock", threading.Lock())
+_LIVE_POLICY_WORKERS_KEY = "_stock8_live_policy_workers"
+_PAPER_WORKER_STATE_PREFIX = "_trading_daytrade_worker_state:paper:"
+# wiz.model() executes this module again, so a class attribute lock is a new
+# lock per Struct class. Worker start/restart must share one per process.
+_STRUCT_WORKER_LOCK = _sys.__dict__.setdefault("_stock8_struct_worker_lock", threading.Lock())
+
+
+def _worker_watchdog_enabled():
+    """STOCK8_WORKER_WATCHDOG=off turns off the watchdog thread and the
+    restart of an ended LIVE dispatcher (the pre-12-07 behaviour)."""
+    value = str(_os.environ.get("STOCK8_WORKER_WATCHDOG", "on") or "on").strip().lower()
+    return value not in ("0", "false", "off", "no")
+# Heartbeat age that counts as "alive but no progress". Each loop stamps its
+# heartbeat every pass (2-300 s apart, also while OFF or the market is
+# closed); the margin covers one slow pass (exit watch, LOC, history reads).
+# PAPER also stamps after every stage; its DB trim/VACUUM and FireGate sync
+# stages run inside the loop and get paper_slow_task while they run.
+_WATCHDOG_STALE_SEC = {"paper_worker": 600, "paper_slow_task": 1800, "dispatch": 900, "exit_ks": 600, "exit_us": 600,
+                       "entry_ks": 1800, "entry_us": 1800, "verify": 600, "loc": 1200, "sync": 1800}
+_WATCHDOG_JOB_LABELS = {"exit_ks": "실거래 국장 단타 청산", "entry_ks": "실거래 국장 단타 진입",
+                        "exit_us": "실거래 미장 단타 청산", "entry_us": "실거래 미장 단타 진입",
+                        "loc": "실거래 무한매수 LOC 예약", "sync": "실거래 무한매수 체결 동기화",
+                        "verify": "실거래 거래 검증"}
 
 
 class _UserScopedDb:
@@ -590,7 +616,7 @@ class Struct:
     _tables_initialized: bool = False   # 테이블 초기화 1회 전용
     _worker_started: bool = False
     _worker_thread = None
-    _worker_lock = threading.Lock()
+    _worker_lock = _STRUCT_WORKER_LOCK
     _worker_force_run: bool = False
     _worker_last_run_at: str = ""
     _worker_last_result: dict = {}
@@ -973,7 +999,17 @@ class Struct:
         if _os.environ.get("STOCK8_BUILD_ONLY") == "1" or "build" in _sys.argv:
             return
         if not PAPER_MODE:
-            self._ensure_live_policy_workers()
+            # A dispatcher that cannot start (e.g. no memory for a thread)
+            # must not fail every Struct() and with it the page that turns
+            # switches OFF; the watchdog retries with backoff and alerts.
+            try:
+                self._ensure_live_policy_workers()
+            except Exception as exc:
+                print(f"Stock8 live policy worker start failed: {type(exc).__name__}")
+            try:
+                self._ensure_worker_watchdog()
+            except Exception as exc:
+                print(f"Stock8 worker watchdog start failed: {type(exc).__name__}")
             try:
                 self._ensure_live_coin_worker()
             except Exception as exc:
@@ -986,13 +1022,19 @@ class Struct:
         owner = str(owner or self._current_user_id() or "").strip()
         if not owner:
             return
+        # Only a process that runs a PAPER worker watches it (scripts loading
+        # Struct without a session never get here).
+        try:
+            self._ensure_worker_watchdog()
+        except Exception as exc:
+            print(f"Stock8 worker watchdog start failed: {type(exc).__name__}")
         try:
             self._ensure_paper_trend_hold_worker()
         except Exception as exc:
             print(f"Stock8 US trend hold worker start failed: {type(exc).__name__}")
         started = False
         state = self._worker_state(owner)
-        with Struct._worker_lock:
+        with _STRUCT_WORKER_LOCK:
             worker = state.get("thread")
             cached_engine_id = int(state.get("engine_id", 0) or 0)
             cached_daytrade_id = int(state.get("daytrade_model_id", 0) or 0)
@@ -1076,13 +1118,21 @@ class Struct:
         session. Entry research, exits and LOC have separate workers so a slow
         recommendation must not block exit checks.
         """
-        registry_key = '_stock8_live_policy_workers'
-        with Struct._worker_lock:
+        registry_key = _LIVE_POLICY_WORKERS_KEY
+        with _STRUCT_WORKER_LOCK:
             registry = getattr(_sys, registry_key, None)
             if registry is not None:
-                return
-            registry = {'jobs': {}, 'error': ''}
-            setattr(_sys, registry_key, registry)
+                # 12-07: a dispatcher whose thread has ended is started again
+                # (worker watchdog). A live or still-starting one is kept;
+                # account jobs keep their registry so live jobs are never doubled.
+                previous = registry.get('thread')
+                if not _worker_watchdog_enabled() or previous is None or previous.is_alive():
+                    return False
+                registry['thread'] = None
+            else:
+                registry = {'jobs': {}, 'error': ''}
+                setattr(_sys, registry_key, registry)
+            registry['dispatch_starts'] = int(registry.get('dispatch_starts', 0) or 0) + 1
 
         def account_job(policy_key, owner, job):
             import flask
@@ -1091,6 +1141,8 @@ class Struct:
                 flask.session['id'] = owner
                 trading = None
                 while True:
+                    # Progress stamp for the worker watchdog (also while OFF).
+                    state['heartbeat_ts'] = time.time()
                     try:
                         if trading is None:
                             trading = Struct()
@@ -1144,12 +1196,16 @@ class Struct:
                         state['last_check'] = _kst_now().isoformat()
                         state['error'] = ''
                     except Exception as exc:
-                        state['status'] = 'error'
-                        state['error'] = str(exc)[:200]
+                        try:
+                            state['status'] = 'error'
+                            state['error'] = str(exc)[:200]
+                        except Exception:
+                            pass  # a failing handler must not end the job
                     time.sleep(300 if job == 'sync' else (15 if job.startswith('exit') else 30))
 
         def dispatch():
             while True:
+                registry['heartbeat_ts'] = time.time()
                 try:
                     # This ORM accepts field predicates, not Django-style
                     # key__startswith. Unknown fields are silently ignored.
@@ -1184,13 +1240,24 @@ class Struct:
                             thread.start()
                     registry['error'] = ''
                 except Exception as exc:
-                    registry['error'] = str(exc)[:200]
+                    try:
+                        registry['error'] = str(exc)[:200]
+                    except Exception:
+                        pass
                 # LIVE has no PAPER maintenance loop; trim the order log here.
-                self._maybe_trim_trade_logs()
+                try:
+                    self._maybe_trim_trade_logs()
+                except Exception:
+                    pass
                 time.sleep(5)
         thread = threading.Thread(target=dispatch, daemon=True, name='stock8-live-policy-dispatch')
-        registry['thread'] = thread
-        thread.start()
+        try:
+            thread.start()
+        finally:
+            # Published only once started: a caller that sees the claimed None
+            # meanwhile waits. A failed start leaves an ended thread to retry.
+            registry['thread'] = thread
+        return True
 
     # ------------------------------------------------------------------ coin
     def coin_policy_read(self):
@@ -3134,6 +3201,10 @@ class Struct:
         while True:
             if generation != int(state.get("generation", 0) or 0):
                 break
+            # Written every pass, also while every switch is OFF or the market
+            # is closed: the worker watchdog reads a stale stamp as a stall.
+            state["heartbeat_ts"] = time.time()
+            state["heartbeat_slow_task"] = ""
             try:
                 interval = self._worker_interval_sec()
                 daytrade_feature_enabled = self._daytrade_feature_enabled()
@@ -3228,6 +3299,8 @@ class Struct:
                     run_started_at = _kst_now().strftime("%Y-%m-%d %H:%M:%S")
 
                     def publish_result():
+                        # Every finished stage also counts as progress.
+                        state["heartbeat_ts"] = time.time()
                         # Publishing heartbeat progress must stay purely local.
                         # Reading the LOC verification store here can block on
                         # every intermediate update and previously prevented the
@@ -3292,7 +3365,10 @@ class Struct:
                     if maintenance_due:
                         result["maintenance"] = {"executed": False, "running": True, "message": "주문 로그 정리 중", "interval_sec": maintenance_interval_sec}
                         publish_result()
+                        # Log trim + VACUUM may run long: the watchdog allows more time.
+                        state["heartbeat_slow_task"] = "maintenance"
                         result["maintenance"] = self._run_background_maintenance()
+                        state["heartbeat_slow_task"] = ""
                         state["last_background_maintenance_ts"] = time.time()
                         state["last_background_maintenance_at"] = _kst_now().strftime("%Y-%m-%d %H:%M:%S")
                         publish_result()
@@ -3300,7 +3376,9 @@ class Struct:
                     if firegate_due:
                         result["firegate_sync"] = {"executed": False, "running": True, "message": "FireGate 포트폴리오 동기화 중", "interval_sec": firegate_interval_sec}
                         publish_result()
+                        state["heartbeat_slow_task"] = "firegate_sync"
                         result["firegate_sync"] = self.run_due_firegate_sync()
+                        state["heartbeat_slow_task"] = ""
                         state["last_firegate_sync_ts"] = time.time()
                         state["last_firegate_sync_at"] = _kst_now().strftime("%Y-%m-%d %H:%M:%S")
                         publish_result()
@@ -3336,27 +3414,18 @@ class Struct:
                     publish_result()
                 time.sleep(2)
             except Exception as e:
-                state["last_result"] = {
-                    "interval_sec": self._worker_interval_sec(),
-                    "last_run_at": _kst_now().strftime("%Y-%m-%d %H:%M:%S"),
-                    "daytrade_feature_enabled": self._daytrade_feature_enabled(),
-                    "daytrade_hard_locked": DAYTRADE_HARD_LOCKED,
-                    "enabled": self._daytrade_feature_enabled() and str(self.get_config("daytrade_auto_enabled", "false")).lower() == "true",
-                    "exit_watch_enabled": self._kr_exit_watch_effective_enabled(),
-                    "us_enabled": self._us_auto_enabled(),
-                    "us_exit_watch_enabled": self._us_exit_watch_effective_enabled(),
-                    "loc_schedule_enabled": str(self.get_config("loc_auto_schedule_enabled", "true") or "true").lower() == "true",
-                    "firegate_sync_enabled": self._firegate_sync_config().get("enabled", False),
-                    "firegate_sync_interval_sec": self._firegate_sync_config().get("interval_sec", 600),
-                    "firegate_last_sync_at": _normalize_kst_timestamp(state.get("last_firegate_sync_at", "")),
-                    "external_cycle_sync_last_at": _normalize_kst_timestamp(state.get("last_external_cycle_sync_at", "")),
-                    "loc_reservation_check_last_at": _normalize_kst_timestamp(state.get("last_loc_reservation_check_at", "")),
-                    "result": {"executed": False, "message": str(e)},
-                }
-                state["last_run_at"] = state["last_result"].get("last_run_at", "")
-                Struct._worker_last_run_at = state["last_run_at"]
-                Struct._worker_last_result = state["last_result"]
-                self._write_worker_status_snapshot(state["last_result"])
+                # 12-07: this handler reads the DB and files again. When it
+                # failed too (memory exhaustion), the exception left the loop
+                # and the worker thread ended. Now it only logs and the loop
+                # tries again on the next pass.
+                try:
+                    self._publish_worker_loop_error(state, e)
+                except Exception as nested:
+                    try:
+                        state["loop_handler_error"] = f"{type(nested).__name__}"
+                        print(f"Stock8 worker loop error handler failed: {type(e).__name__} / {type(nested).__name__}")
+                    except Exception:
+                        pass
                 time.sleep(5)
         if generation == int(state.get("generation", 0) or 0):
             state["thread"] = None
@@ -3364,6 +3433,268 @@ class Struct:
         if Struct._worker_thread is current:
             Struct._worker_thread = None
             Struct._worker_started = False
+
+    def _publish_worker_loop_error(self, state, e):
+        """The worker loop's error snapshot; may raise (the loop guards it)."""
+        state["last_result"] = {
+            "interval_sec": self._worker_interval_sec(),
+            "last_run_at": _kst_now().strftime("%Y-%m-%d %H:%M:%S"),
+            "daytrade_feature_enabled": self._daytrade_feature_enabled(),
+            "daytrade_hard_locked": DAYTRADE_HARD_LOCKED,
+            "enabled": self._daytrade_feature_enabled() and str(self.get_config("daytrade_auto_enabled", "false")).lower() == "true",
+            "exit_watch_enabled": self._kr_exit_watch_effective_enabled(),
+            "us_enabled": self._us_auto_enabled(),
+            "us_exit_watch_enabled": self._us_exit_watch_effective_enabled(),
+            "loc_schedule_enabled": str(self.get_config("loc_auto_schedule_enabled", "true") or "true").lower() == "true",
+            "firegate_sync_enabled": self._firegate_sync_config().get("enabled", False),
+            "firegate_sync_interval_sec": self._firegate_sync_config().get("interval_sec", 600),
+            "firegate_last_sync_at": _normalize_kst_timestamp(state.get("last_firegate_sync_at", "")),
+            "external_cycle_sync_last_at": _normalize_kst_timestamp(state.get("last_external_cycle_sync_at", "")),
+            "loc_reservation_check_last_at": _normalize_kst_timestamp(state.get("last_loc_reservation_check_at", "")),
+            "result": {"executed": False, "message": str(e)},
+        }
+        state["last_run_at"] = state["last_result"].get("last_run_at", "")
+        Struct._worker_last_run_at = state["last_run_at"]
+        Struct._worker_last_result = state["last_result"]
+        self._write_worker_status_snapshot(state["last_result"])
+
+    # ------------------------------------------------------- worker watchdog
+    def _ensure_worker_watchdog(self):
+        """12-07: one daemon thread per process checks the long-running
+        workers every CHECK_INTERVAL_SEC (decisions in worker_watchdog.py).
+        It revives only an ended thread whose switch is ON, through the
+        same start path a page request uses, and alerts on Discord.
+        Returns True when it started the watchdog thread."""
+        if _os.environ.get("STOCK8_BUILD_ONLY") == "1" or "build" in _sys.argv:
+            return False
+        if not _worker_watchdog_enabled():
+            return False
+        with _WATCHDOG_LOCK:
+            registry = _sys.__dict__.get(_WATCHDOG_KEY)
+            if not isinstance(registry, dict):
+                registry = {"status": "starting", "error": "", "passes": 0, "starts": 0}
+                _sys.__dict__[_WATCHDOG_KEY] = registry
+            thread = registry.get("thread")
+            if thread is not None and thread.is_alive():
+                return False
+            mod = self.model("worker_watchdog")
+            dog = registry.get("dog")
+            if dog is None:
+                # Incidents live with the registry, so a restarted watchdog
+                # does not alert the same incident again.
+                dog = mod.Watchdog(notify=self._watchdog_notify,
+                                   log=lambda text: print(f"Stock8 worker watchdog: {text}"))
+                registry["dog"] = dog
+            interval = float(mod.CHECK_INTERVAL_SEC)
+
+            def run():
+                while True:
+                    time.sleep(interval)
+                    try:
+                        registry["heartbeat_ts"] = time.time()
+                        with wiz.server.app.flask.test_request_context("/"):
+                            dog.check(self._watchdog_probes(), time.time())
+                        registry["passes"] = int(registry.get("passes", 0) or 0) + 1
+                        registry["status"] = "running"
+                        registry["error"] = ""
+                    except Exception as exc:
+                        try:
+                            registry["status"] = "error"
+                            registry["error"] = type(exc).__name__
+                        except Exception:
+                            pass
+
+            thread = threading.Thread(target=run, daemon=True, name="stock8-worker-watchdog")
+            registry["thread"] = thread
+            registry["starts"] = int(registry.get("starts", 0) or 0) + 1
+            thread.start()
+            return True
+
+    def _watchdog_probes(self):
+        return self._watchdog_paper_probes() if PAPER_MODE else self._watchdog_live_probes()
+
+    def _watchdog_notify(self, owners, text, kind="", key=""):
+        """Discord alert to each owner's webhook (the one coin and trade
+        verification alerts use); nothing without a webhook. Never raises."""
+        prefix = "[stock8 작업 감시·모의]" if PAPER_MODE else "[stock8 작업 감시]"
+        sent = False
+        for owner in sorted({str(o or "").strip() for o in (owners or [])} - {""}):
+            try:
+                webhook = str((self.coin_alert_settings(owner) or {}).get("webhook", "") or "")
+                if webhook:
+                    sent = bool(self.model("notifier").shared().discord(webhook, f"{prefix} {text}")) or sent
+            except Exception:
+                pass
+        return sent
+
+    def _paper_worker_lanes_on(self):
+        """Lanes the PAPER worker acts on for the session owner, read the same
+        way _background_worker_loop reads them. Empty means everything is OFF."""
+        lanes = []
+        if self._daytrade_feature_enabled() and str(self.get_config("daytrade_auto_enabled", "false")).lower() == "true":
+            lanes.append("ks_entry")
+        if self._kr_exit_watch_effective_enabled():
+            lanes.append("ks_exit")
+        if self._us_auto_enabled():
+            lanes.append("us_entry")
+        if self._us_exit_watch_effective_enabled():
+            lanes.append("us_exit")
+        auto_trade = str(self.get_config("auto_trade_enabled", "false") or "false").lower() == "true"
+        if auto_trade and str(self.get_config("loc_auto_schedule_enabled", "true") or "true").lower() == "true":
+            lanes.append("loc")
+        if self._firegate_sync_config().get("enabled", False):
+            lanes.append("firegate")
+        return lanes
+
+    def _paper_watchdog_owner_ok(self, owner):
+        # Same owner checks as the restart resume (_remembered_paper_worker_owner).
+        if not owner or not self.orm.use("user").get(id=owner):
+            return False
+        return bool(wiz.model("portal/trading/paper_subscription")(wiz.server.path.root).enabled(owner))
+
+    def _watchdog_paper_reviver(self, owner, previous):
+        import flask
+
+        def revive():
+            with wiz.server.app.flask.test_request_context("/"):
+                flask.session["id"] = owner
+                # The page-request start path. It re-checks is_alive() under
+                # the worker lock, so a running loop is never doubled.
+                self._ensure_background_worker(owner=owner)
+            thread = self._worker_state(owner).get("thread")
+            return thread is not None and thread is not previous and thread.is_alive()
+        return revive
+
+    def _watchdog_paper_probes(self):
+        import flask
+        probes = []
+        for key, state in list(_sys.__dict__.items()):
+            if not isinstance(key, str) or not key.startswith(_PAPER_WORKER_STATE_PREFIX) or not isinstance(state, dict):
+                continue
+            owner = key[len(_PAPER_WORKER_STATE_PREFIX):].strip()
+            if not owner:
+                continue
+            # Only workers that already ran in this process are watched.
+            thread = state.get("thread")
+            enabled = None
+            try:
+                with wiz.server.app.flask.test_request_context("/"):
+                    flask.session["id"] = owner
+                    enabled = bool(self._paper_watchdog_owner_ok(owner) and self._paper_worker_lanes_on())
+            except Exception:
+                enabled = None  # a failed read is not OFF: no revive, no alert
+            probes.append({
+                "key": "paper_worker:" + owner, "label": "모의 매매 워커(국장·미장 단타, 무한매수)",
+                "owners": [owner], "enabled": enabled, "started": thread is not None,
+                "alive": bool(thread is not None and thread.is_alive()),
+                "heartbeat_ts": state.get("heartbeat_ts"),
+                "stale_after_sec": _WATCHDOG_STALE_SEC["paper_slow_task" if state.get("heartbeat_slow_task") else "paper_worker"],
+                "revive": self._watchdog_paper_reviver(owner, thread),
+            })
+        registry = _sys.__dict__.get(_USTH_WORKER_KEY)
+        if isinstance(registry, dict) and registry.get("thread") is not None:
+            thread = registry["thread"]
+            enabled, owner = None, ""
+            try:
+                policy = self.us_trend_hold_policy_read()
+                owner = str(policy.get("owner_user_id", "") or "")
+                ledger = self.us_trend_hold_ledger()
+                pending = any((s or {}).get("pending") for s in (ledger.get("sleeves") or {}).values())
+                enabled = bool(owner and (policy.get("enabled") or pending) and self.orm.use("user").get(id=owner)
+                               and self._current_user_is_admin(owner))
+            except Exception:
+                enabled = None
+            # No restart path exists for this worker: alert only.
+            probes.append({"key": "paper_us_trend_hold", "label": "모의 미장 추세보유", "owners": [owner],
+                           "enabled": enabled, "started": True, "alive": thread.is_alive(),
+                           "heartbeat_ts": None, "stale_after_sec": None, "revive": None})
+        return probes
+
+    def _watchdog_live_policies(self):
+        """{policy row key: policy} for order policies whose owner exists."""
+        rows = self.orm.use("trading_config", module="trading").rows(
+            key=lambda field: field.startswith("order_policy_v1:"), dump=10000) or []
+        policies = {}
+        for row in rows:
+            key = str(row.get("key", "") or "")
+            if not key.startswith("order_policy_v1:"):
+                continue
+            try:
+                policy = _json.loads(row.get("value", "{}"))
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(policy, dict):
+                continue
+            owner = str(policy.get("owner_user_id", "") or "")
+            if owner and self.orm.use("user").get(id=owner):
+                policies[key] = policy
+        return policies
+
+    def _watchdog_live_job_enabled(self, policy, job):
+        lanes = ("infinite_buy", "daytrade_ks", "daytrade_us")
+        if job == "verify":
+            return any(policy.get(lane) is True for lane in lanes)
+        lane = "infinite_buy" if job in ("loc", "sync") else ("daytrade_us" if job.endswith("_us") else "daytrade_ks")
+        if lane != "infinite_buy" and DAYTRADE_HARD_LOCKED:
+            return False
+        return policy.get(lane) is True
+
+    def _watchdog_live_probes(self):
+        probes = []
+        try:
+            policies = self._watchdog_live_policies()
+        except Exception:
+            policies = None  # unknown: no revive, no alert this pass
+        lanes = ("infinite_buy", "daytrade_ks", "daytrade_us")
+        on_owners = sorted({str(p.get("owner_user_id")) for p in (policies or {}).values()
+                            if any(p.get(lane) is True for lane in lanes)})
+        registry = getattr(_sys, _LIVE_POLICY_WORKERS_KEY, None)
+        if isinstance(registry, dict):
+            thread = registry.get("thread")
+            probes.append({
+                "key": "live_dispatch", "label": "실거래 작업 분배기(단타·무한매수·검증 작업 관리)",
+                "owners": on_owners, "enabled": None if policies is None else bool(on_owners),
+                "started": thread is not None, "alive": bool(thread is not None and thread.is_alive()),
+                "heartbeat_ts": registry.get("heartbeat_ts"), "stale_after_sec": _WATCHDOG_STALE_SEC["dispatch"],
+                # The existing start path; it restarts only an ended dispatcher.
+                "revive": lambda: bool(self._ensure_live_policy_workers()),
+            })
+            for (policy_key, job), state in list((registry.get("jobs") or {}).items()):
+                job_thread = (state or {}).get("thread")
+                if job_thread is None or not job_thread.is_alive():
+                    continue  # the dispatcher starts an ended job again within 5 s
+                policy = (policies or {}).get(policy_key)
+                if policies is None:
+                    enabled = None
+                else:
+                    enabled = bool(policy) and self._watchdog_live_job_enabled(policy, job)
+                probes.append({
+                    "key": f"live_job:{policy_key}:{job}", "label": _WATCHDOG_JOB_LABELS.get(job, job),
+                    "owners": [str((policy or {}).get("owner_user_id", "") or "")], "enabled": enabled,
+                    "started": True, "alive": True, "heartbeat_ts": state.get("heartbeat_ts"),
+                    "stale_after_sec": _WATCHDOG_STALE_SEC.get(job, 1800), "revive": None,
+                })
+        coin = _sys.__dict__.get(_COIN_WORKER_KEY)
+        coin_owner = ""
+        if isinstance(coin, dict) and coin.get("thread") is not None and coin.get("status") != "locked_elsewhere":
+            enabled = None
+            try:
+                policy = self.coin_policy_read()
+                coin_owner = str(policy.get("owner_user_id", "") or "")
+                enabled = bool(not COIN_HARD_LOCKED and policy.get("mode") in ("shadow", "live") and coin_owner)
+            except Exception:
+                enabled = None
+            # No restart path (the worker holds a process file lock): alert only.
+            probes.append({"key": "live_coin", "label": "코인 자동매매", "owners": [coin_owner], "enabled": enabled,
+                           "started": True, "alive": coin["thread"].is_alive(),
+                           "heartbeat_ts": None, "stale_after_sec": None, "revive": None})
+        awake = _sys.__dict__.get("_stock8_keep_awake_thread")
+        if awake is not None and hasattr(awake, "is_alive"):
+            probes.append({"key": "live_keep_awake", "label": "PC 절전 방지",
+                           "owners": sorted(set(on_owners) | ({coin_owner} - {""})), "enabled": True,
+                           "started": True, "alive": awake.is_alive(),
+                           "heartbeat_ts": None, "stale_after_sec": None, "revive": None})
+        return probes
 
     def worker_status(self):
         self._ensure_background_worker()
