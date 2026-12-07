@@ -26,6 +26,10 @@ jobs:
       PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@v4
+        with:
+          # test_ks_entry_gate_and_archive compares against an older engine
+          # via `git show <commit>:...`; a shallow clone would skip it.
+          fetch-depth: 0
 
       - uses: actions/setup-python@v5
         with:
