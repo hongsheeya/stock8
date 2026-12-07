@@ -28,7 +28,7 @@ from test_daytrade_engine_regressions import _StrategyStub, _engine_with_state
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 ENGINE = regressions.daytrade_engine
 ENGINE_REL = "src/portal/trading/model/struct/daytrade_engine.py"
-BASE_COMMIT = "2640b6d"
+BASE_COMMIT = "732eb63"  # 2640b6d before the 12-03 history rewrite
 
 
 def _budget(**_kw):
