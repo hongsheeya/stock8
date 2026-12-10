@@ -32,7 +32,7 @@ class UsEntrySizingTests(unittest.TestCase):
                 for symbol, price in prices.items()]
         quantities = {}
 
-        def execute_live(symbol, market="US", seed=0, name="", strategy_id=""):
+        def execute_live(symbol, market="US", seed=0, name="", strategy_id="", auto_exit=False):
             budget = engine._market_buy_budget(seed, prices[symbol], market="US")
             quantities[symbol] = engine._buy_qty(budget["buy_budget"], prices[symbol])
             return {"executed": False, "action": "HOLD", "status": {"signal": {"action": "HOLD"}}}

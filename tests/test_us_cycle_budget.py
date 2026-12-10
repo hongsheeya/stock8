@@ -73,6 +73,8 @@ class UsCycleBudgetTests(unittest.TestCase):
         buy = dict(submitted=True, executed=False, action='BUY1', order_value=40)
         result, engine = self.run_cycle([buy, buy, buy])
         self.assertEqual([c.kwargs['seed'] for c in engine.execute_live.call_args_list], [60000, 40000])
+        # The US auto cycle's sells are automatic exits too (deep limit, cancel/replace).
+        self.assertTrue(all(c.kwargs['auto_exit'] is True for c in engine.execute_live.call_args_list))
         self.assertEqual(result['results'][0]['remaining_seed_after'], 40000)
         self.assertTrue(result['results'][0]['submitted'])
 
