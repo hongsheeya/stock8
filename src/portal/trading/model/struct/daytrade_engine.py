@@ -2228,6 +2228,58 @@ class DomesticDaytradeEngine:
             return round(price, 4)
         return round(price, 2)
 
+    # -- US automatic exit: deep limit ------------------------------------
+    # 12-04 PAPER SMX: a stop-loss limit 1% under the decision price ($3.98
+    # for $4.02) never filled as SMX fell to $3.58 within the minute, and each
+    # replacement was again 1% under. KIS has no US market order, but a sell
+    # limit under the market fills at the best bid, so an automatic exit now
+    # goes out well under the current price: in effect a market sell with a
+    # floor. Each replacement in the same exit goes deeper, from a fresh
+    # quote: 5% -> 8% -> 12% -> 15% (+3, +4, +5 points ...), capped.
+    # 12-07 order-safety review: whether an exchange's limit-price protection
+    # rejects a limit that far under the market is not confirmed, so LIVE
+    # stops at 10% unless set otherwise (PAPER 15%).
+    _US_EXIT_BUFFER_DEFAULT = 5.0
+    _US_EXIT_BUFFER_CAP_DEFAULT_PAPER = 15.0
+    _US_EXIT_BUFFER_CAP_DEFAULT_LIVE = 10.0
+    _US_EXIT_BUFFER_HARD_MAX = 20.0   # no setting goes deeper than this
+
+    def _us_exit_buffer_cap(self):
+        base = self._us_exit_buffer_base()
+        default = self._US_EXIT_BUFFER_CAP_DEFAULT_PAPER if _PAPER_MODE else self._US_EXIT_BUFFER_CAP_DEFAULT_LIVE
+        cap = self._safe_float(self._config("daytrade_us_exit_limit_max_buffer_pct", str(default)), default)
+        return min(max(cap, base), self._US_EXIT_BUFFER_HARD_MAX)
+
+    # A rejected deep exit (12-07 order-safety review). The broker's own words
+    # are judged, not the "(rt_cd=..., price=...)" tail kis_api appends.
+    _US_PRICE_REJECT_MARKERS = ("가격", "단가", "호가", "상한", "하한", "price", "PRICE", "Price")
+    _US_EXIT_SEND_FAIL_ALERT = 3      # consecutive failed sends of one exit: alert once
+
+    @classmethod
+    def _us_price_rejection(cls, message):
+        """Whether a failed US sell reads as a rejection of its price."""
+        text = str(message or "")
+        if "]: " in text:
+            text = text.split("]: ", 1)[1]
+        text = text.split(" (rt_cd=", 1)[0]
+        return any(marker in text for marker in cls._US_PRICE_REJECT_MARKERS)
+
+    def _us_exit_buffer_base(self):
+        base = self._safe_float(self._config("daytrade_us_exit_limit_buffer_pct", str(self._US_EXIT_BUFFER_DEFAULT)),
+                                self._US_EXIT_BUFFER_DEFAULT)
+        return min(max(base, 1.0), self._US_EXIT_BUFFER_HARD_MAX)
+
+    def _us_exit_buffer_pct(self, step=0):
+        """Percent under the basis for an automatic US exit; step = how many
+        orders of this exit were already cancelled above the market."""
+        step = max(0, self._safe_int(step, 0))
+        extra = 3 * step + step * (step - 1) / 2   # +3, +4, +5 ... points per replacement
+        return round(min(self._us_exit_buffer_base() + extra, self._us_exit_buffer_cap()), 4)
+
+    def _us_exit_limit_price(self, basis, step=0):
+        """KIS tick: $0.01 from $1, $0.0001 under $1 (_round_usd_price)."""
+        return self._round_usd_price(self._safe_float(basis, 0) * (1 - self._us_exit_buffer_pct(step) / 100))
+
     # Take-profit / stop-loss per US strategy, as in its backtest
     # (daytrade.py _simulate_us_*_session): (tp key, default, floor, sl key, default, floor).
     _US_EXIT_LEVELS = {
@@ -2612,6 +2664,9 @@ class DomesticDaytradeEngine:
         state.pop("pending_sell_replaces", None)
         state.pop("pending_sell_cancel_seen_at", None)
         state.pop("pending_sell_cancel_seen_filled", None)
+        state.pop("pending_sell_exit_step", None)
+        state.pop("pending_sell_exit_started_at", None)
+        state.pop("pending_sell_auto_exit", None)
         for key in self._US_EXIT_HOLD_KEYS:
             state.pop(key, None)
 
@@ -3566,14 +3621,35 @@ class DomesticDaytradeEngine:
     # fresh quote is cancelled. Only the broker's CANCELLED/FILLED row releases
     # it (_apply_us_pending_evidence); the next exit watch then sells what the
     # balance still holds, priced from the current quote.
-    _US_EXIT_REPLACE_MIN_AGE_SEC = 60    # the order (and KIS's late fill notice) gets a minute
-    _US_EXIT_REPLACE_BELOW_SEC = 30      # every fresh quote below the limit for this long
+    #
+    # 12-07 (user: "deep limit, unlimited re-orders"): the exit goes out 5%
+    # under the market and each replacement deeper (_us_exit_buffer_pct).
+    # Since a limit that deep is under the market unless the price has
+    # already fallen more than the buffer, a quote under it is a real fast
+    # fall, so the waits are short: 20 s for the order (KIS's fill notice
+    # comes within seconds; the cancel of a filled order is refused and the
+    # FILLED row books it), then 10 s of fresh quotes under the limit (one or
+    # two LIVE exit-watch passes; PAPER's 20 s quote cache can make a cancel
+    # come early, never a second sell). The daily cap of 4 replacements is
+    # gone: it stopped the stop-loss mid-fall. What still bounds the loop:
+    # every replacement waits for the broker's CANCELLED/FILLED row read
+    # twice plus a balance read (_us_cancel_release_gate), at most one cancel
+    # per 30 s per symbol, and an owner alert at 10 a day and when an exit
+    # stays unfilled for 5 minutes.
+    _US_EXIT_REPLACE_MIN_AGE_SEC = 20    # the order (and KIS's fill notice) gets this long
+    _US_EXIT_REPLACE_BELOW_SEC = 10      # every fresh quote below the limit for this long
     _US_EXIT_CANCEL_RETRY_SEC = 30       # after a failed cancel request
     _US_EXIT_CANCEL_RECHECK_SEC = 90     # after an accepted one the broker still lists open
     _US_EXIT_CANCEL_MAX_ATTEMPTS = 3     # cancel requests per order
-    _US_EXIT_REPLACE_MAX_PER_DAY = 4     # cancelled exits per symbol per US session
+    _US_EXIT_REPLACE_MIN_GAP_SEC = 30    # between cancels of two orders of one symbol
+    _US_EXIT_REPLACE_ALERT_PER_DAY = 10  # replacements of one symbol in a session: alert once, keep going
+    _US_EXIT_UNFILLED_ALERT_MIN = 5      # an exit unfilled this long in the regular session: alert once
     _US_EXIT_REPLACE_BASIS_TTL_SEC = 900
-    _US_EXIT_REPLACE_MARKER_KEYS = ("us_exit_replace_order", "us_exit_replace_quote", "us_exit_replace_at")
+    _US_EXIT_CHAIN_SEC = 120             # a sell this soon after a cancelled exit's release continues it
+    _US_EXIT_QUOTE_FLOOR = 0.9           # a basis quote under 90% of its reference is not used
+    # Carried from a cancelled exit to its replacement (popped when it goes out).
+    _US_EXIT_REPLACE_MARKER_KEYS = ("us_exit_replace_order", "us_exit_replace_quote", "us_exit_replace_at",
+                                    "us_exit_replace_step", "us_exit_replace_started", "us_exit_replace_shallow")
 
     def _us_exit_replace_enabled(self):
         # On by default in LIVE and PAPER (12-05: the same protection is
@@ -3612,7 +3688,10 @@ class DomesticDaytradeEngine:
 
     @staticmethod
     def _us_exit_replace_eligible(state):
-        """An automatic US exit sell awaiting its fill: not manual, MOC or forced."""
+        """A US exit sell of the strategy awaiting its fill: not manual, MOC
+        or forced. The screen's signal button's sell qualifies too (12-07
+        re-review: left resting it blocked the exit watch's stop-loss); it
+        stays at 1% under the quote (_us_exit_shallow)."""
         state = state or {}
         if not state.get("pending_sell_order_no") or state.get("pending_buy_order_no") or state.get("pending_sell_forced"):
             return False
@@ -3627,10 +3706,12 @@ class DomesticDaytradeEngine:
         return self._us_marketable_price(state.get("pending_sell_price", 0), "SELL")
 
     def _us_fresh_quote(self, symbol):
-        """KIS last price, or 0.0; never the balance's evaluation price. PAPER
-        answers GETs from a read cache (20 s during the US session), so there
-        the quote may be up to 20 s old; the 30 s below-limit window and the
-        broker's own limit check (order_price vs quote) absorb that."""
+        """KIS last price, or 0.0; never the balance's evaluation price (the
+        KIS US price API used here has no bid). PAPER answers GETs from a read
+        cache (20 s during the US session), so there the quote may be up to
+        20 s old: a stale low quote can only cancel early and price deeper,
+        and the broker's own limit check (order_price vs quote) stops a cancel
+        of a limit already under the market."""
         broker = self._broker()
         try:
             with broker.request_options(timeout=5, retries=0):
@@ -3661,7 +3742,7 @@ class DomesticDaytradeEngine:
         row does, through the same evidence path as every pending US order.
         Returns what it did, for the watch result."""
         symbol = str(symbol or "").strip().upper()
-        if not symbol or not self._us_exit_replace_enabled():
+        if not symbol or not self._us_exit_replace_enabled() or not self._exit_watch_switch_on("US"):
             return "off"
         try:
             if self._is_infinite_buy_symbol(symbol, "US"):
@@ -3679,15 +3760,23 @@ class DomesticDaytradeEngine:
     def _us_exit_replace_locked(self, symbol):
         key = self._state_key(symbol, "US")
         state = dict((self._load_state_map() or {}).get(key) or {})
-        if not self._us_exit_replace_eligible(state):
-            return "none"
+        eligible = self._us_exit_replace_eligible(state)
         order_no = str(state.get("pending_sell_order_no", "") or "")
+        kind = str(state.get("pending_sell_type", "") or "").upper()
+        # The unfilled alert covers every resting sell but the MOC guard
+        # (which rests until the close by design), before the eligibility
+        # test (12-07 re-review).
+        if not order_no or kind == "SELL_MOC":
+            return "none"
         if not self._us_regular_session_now():
-            return "market_closed"
+            return "market_closed" if eligible else "none"
         if self._us_pending_session_over(state.get("pending_sell_placed_at", "")):
             # A day order past its session (a carried one): nothing is left at
             # the broker to cancel. The follow-up of this pass expires it.
-            return "session_over"
+            return "session_over" if eligible else "none"
+        self._us_exit_unfilled_alert(key, state, symbol, order_no)
+        if not eligible:
+            return "none"
         age = self._seconds_since(state.get("pending_sell_placed_at"))
         if age is None or age < self._US_EXIT_REPLACE_MIN_AGE_SEC:
             return "young"
@@ -3709,14 +3798,11 @@ class DomesticDaytradeEngine:
                                         f"취소 요청 {attempts}회에도 브로커 취소 확인 없음 · 체결·취소 확인 또는 만료까지 손절 보류")
                 return "cancel_capped"
         else:
-            used = self._safe_int(state.get("us_exit_replace_count", 0), 0) if state.get("us_exit_replace_day") == day else 0
-            if used >= self._US_EXIT_REPLACE_MAX_PER_DAY:
-                self._append_runtime_log(
-                    "warning", f"{symbol} 오늘 청산 주문 취소·재주문 {used}회 한도에 도달해 주문 {order_no}는 취소하지 않고 체결·만료를 기다립니다.",
-                    symbol=symbol, market="US", dedup_sec=1800)
-                self._us_exit_hold_save(key, state, symbol, order_no,
-                                        f"오늘 취소·재주문 {used}회 한도 도달 · 시세보다 높은 청산 주문을 취소하지 않고 체결·만료까지 대기")
-                return "replace_capped"
+            # No daily cap (12-07). A runaway guard instead: one cancel per
+            # _US_EXIT_REPLACE_MIN_GAP_SEC per symbol, whichever order it was.
+            gap = self._seconds_since(state.get("us_exit_replace_last_at"))
+            if gap is not None and 0 <= gap < self._US_EXIT_REPLACE_MIN_GAP_SEC:
+                return "replace_gap"
         quote = self._us_fresh_quote(symbol)
         limit = self._us_exit_pending_limit(state)
         if quote <= 0 or limit <= 0:
@@ -3773,10 +3859,20 @@ class DomesticDaytradeEngine:
                 used = self._safe_int(live.get("us_exit_replace_count", 0), 0) if live.get("us_exit_replace_day") == day else 0
                 live["us_exit_replace_day"] = day
                 live["us_exit_replace_count"] = used + 1
-                # Read by the replacement sell (_us_exit_replace_basis).
+                live["us_exit_replace_last_at"] = self._timestamp()
+                # Read by the replacement sell (_us_exit_replace_basis): it
+                # goes one step deeper and stays in the same exit.
                 live["us_exit_replace_order"] = order_no
                 live["us_exit_replace_quote"] = round(quote, 4)
                 live["us_exit_replace_at"] = self._timestamp()
+                live["us_exit_replace_step"] = self._safe_int(live.get("pending_sell_exit_step", 0), 0) + 1
+                live["us_exit_replace_started"] = str(live.get("pending_sell_exit_started_at")
+                                                      or live.get("pending_sell_placed_at") or "")
+                # A signal-button exit is replaced at 1% again, never deeper.
+                live["us_exit_replace_shallow"] = live.get("pending_sell_auto_exit") is False
+                if used + 1 == self._US_EXIT_REPLACE_ALERT_PER_DAY and live.get("us_exit_replace_count_alerted") != day:
+                    live["us_exit_replace_count_alerted"] = day
+                    decision["count_alert"] = used + 1
             decision.update(outcome="cancel", remaining=remaining, attempts=attempts)
 
         if not self._us_exit_replace_save(key, order_no, apply):
@@ -3804,6 +3900,11 @@ class DomesticDaytradeEngine:
                 live["pending_sell_cancel_error"] = error
 
         self._us_exit_replace_save(key, order_no, record)
+        if decision.get("count_alert"):
+            # A sign of a runaway or a stock in free fall: tell the owner once
+            # a session, keep chasing (the stop-loss must not stop).
+            self._notify_owner(f"{symbol} 오늘 청산 주문 취소·재주문이 {decision['count_alert']}회에 이르렀습니다. "
+                               "한도 없이 계속 더 낮은 지정가로 다시 내고 있으니 시세와 증권사 주문 내역을 확인해 주세요.")
         kind = str(state.get("pending_sell_type", "") or "SELL")
         head = (f"{symbol} {kind} 주문 {order_no}: 시세 ${quote:g}가 {int(below_for)}초째 지정가 ${limit:g}보다 낮아 "
                 f"남은 {decision['remaining']}주 취소를 요청했습니다 ({decision['attempts']}/{self._US_EXIT_CANCEL_MAX_ATTEMPTS})")
@@ -3811,7 +3912,9 @@ class DomesticDaytradeEngine:
             self._append_runtime_log("warning", f"{head} — 취소 요청 실패: {error}. 주문은 그대로 대기하고 다시 확인합니다.",
                                      symbol=symbol, market="US", dedup_sec=60)
             return "cancel_failed"
-        self._append_runtime_log("warning", f"{head}. 브로커가 취소를 확인한 뒤에만 남은 수량을 현재가로 다시 냅니다.",
+        next_step = self._safe_int(state.get("pending_sell_exit_step", 0), 0) + 1
+        self._append_runtime_log("warning", f"{head}. 브로커가 취소를 확인한 뒤에만 남은 수량을 현재가 "
+                                            f"-{self._us_exit_buffer_for(state, next_step):g}% 지정가로 다시 냅니다.",
                                  symbol=symbol, market="US", dedup_sec=60)
         return "cancel_requested"
 
@@ -3821,7 +3924,11 @@ class DomesticDaytradeEngine:
         if left <= 0:
             for key in self._US_EXIT_REPLACE_MARKER_KEYS:
                 state.pop(key, None)
-        tail = (f" — 남은 {left}주는 다음 청산 감시에서 현재가로 다시 냅니다" if left > 0
+        # When the rest was freed: only a sell soon after continues this exit
+        # (_us_exit_replace_basis). Not a us_exit_replace_* key, which a
+        # signal pass's store takes from the stored copy.
+        state["us_exit_released_at"] = self._timestamp()
+        tail =(f" — 남은 {left}주는 다음 청산 감시에서 현재가로 다시 냅니다" if left > 0
                 else " — 남은 수량이 없어 다시 내지 않습니다")
         try:
             self._append_runtime_log("info", f"{symbol} 청산 주문 {order_no} 브로커 확인: {status} · 체결 {filled_qty}주{tail}",
@@ -3944,6 +4051,51 @@ class DomesticDaytradeEngine:
             return
         self._us_exit_replace_save(key, order_no, lambda live: self._us_exit_hold(live, symbol, order_no, reason))
 
+    def _us_exit_shallow(self, state):
+        """Whether this exit goes out at the 1% limit instead of the deep
+        steps: a sell of the screen's signal button (and its replacements),
+        or a symbol whose deep limit the broker refused on price today."""
+        state = state or {}
+        if state.get("pending_sell_order_no") and state.get("pending_sell_auto_exit") is False:
+            return True
+        return state.get("us_exit_price_reject_day") == self._us_session_date(self._now().replace(tzinfo=None))
+
+    def _us_exit_buffer_for(self, state, step):
+        return 1.0 if self._us_exit_shallow(state) else self._us_exit_buffer_pct(step)
+
+    def _us_exit_unfilled_alert_sec(self):
+        minutes = self._safe_float(self._config("daytrade_us_exit_unfilled_alert_min", str(self._US_EXIT_UNFILLED_ALERT_MIN)),
+                                   self._US_EXIT_UNFILLED_ALERT_MIN)
+        return min(max(minutes, 1.0), 60.0) * 60
+
+    def _us_exit_unfilled_alert(self, key, state, symbol, order_no):
+        """Alert the owner once per exit (the first order and its
+        replacements) unfilled this long in today's regular session. Called
+        from the exit watch's check in the regular session only; time before
+        09:30 ET (a pre-market exit) does not count. Never sells or cancels."""
+        started = str(state.get("pending_sell_exit_started_at") or state.get("pending_sell_placed_at") or "")
+        if not started or str(state.get("us_exit_replace_alerted_for", "") or "") == started:
+            return False
+        since = self._seconds_since(started)
+        if since is None:
+            return False
+        et = self._us_et_now()
+        since_open = (et - et.replace(hour=9, minute=30, second=0, microsecond=0)).total_seconds()
+        unfilled = min(since, since_open)
+        if unfilled < self._us_exit_unfilled_alert_sec():
+            return False
+        if not self._us_exit_replace_save(key, order_no, lambda live: live.update(us_exit_replace_alerted_for=started)):
+            return False
+        step = self._safe_int(state.get("pending_sell_exit_step", 0), 0)
+        limit = self._us_exit_pending_limit(state)
+        qty = self._safe_int(state.get("pending_sell_qty", 0), 0)
+        message = (f"{symbol} {state.get('pending_sell_type', 'SELL')} 청산이 {int(unfilled // 60)}분째 체결되지 않았습니다 · "
+                   f"주문 {order_no} {qty}주 · 지정가 ${limit:g} (현재가 -{self._us_exit_buffer_for(state, step):g}%, 재주문 {step}회). "
+                   "시세보다 높으면 계속 취소 후 새 시세 기준으로 다시 냅니다. 거래정지·호가 공백인지 증권사 화면을 확인해 주세요.")
+        self._log_us_exit_gate("warning", symbol, message)
+        self._notify_owner(message)
+        return True
+
     def _notify_owner(self, text, market="US"):
         """Best effort, never raises: the Discord webhook the owner already set
         for coin and trade-verification alerts (struct.coin_alert_settings),
@@ -3970,25 +4122,63 @@ class DomesticDaytradeEngine:
             pass
 
     def _us_exit_replace_basis(self, state, symbol, current_price):
-        """(price basis, replaced order no) for an automatic US sell.
+        """{"basis", "replaces", "step", "started"} for an automatic US sell.
 
-        After an exit was cancelled above the market, its replacement is priced
-        from the lower of the signal price and a fresh quote. The exit watch's
-        signal price is the balance's evaluation price, which on 12-04 stood
-        above the market (the 05:41 order); re-sending at it would only rest
-        above the market again. A lower sell limit still fills at the bid."""
+        Every automatic exit is priced from the lower of the signal price and
+        a fresh KIS last price. The exit watch's signal price is the
+        balance's evaluation price, which on 12-04 stood above the market
+        (the 05:41 order). A failed quote falls back to the signal price (or,
+        for a replacement, the quote the cancel saw): the exit still goes out.
+
+        A sell continues an exit cancelled above the market (next, deeper
+        step; same start for the unfilled alert) only when it goes out within
+        _US_EXIT_CHAIN_SEC of that order's release; a later sell is a new
+        exit signal and starts over (12-07 review).
+
+        Floor (12-07 review): a quote under 90% of the reference is suspect
+        (get_current_price falls back to another exchange's last price), so
+        the basis goes no lower than 90% of the reference. The quote is not
+        dropped (re-review): in a fall the signal price (the balance's
+        evaluation) stands above the market, and an order at it rests above
+        the market for a whole replace cycle. The reference is the signal
+        price for a first order and, for a replacement, the quote the cancel
+        saw: that one already stayed under the previous limit for 10 s of
+        fresh reads, so a real fall is followed at most ~10% per round."""
         price = self._safe_float(current_price, 0)
-        replaced = str((state or {}).get("us_exit_replace_order", "") or "")
-        if not replaced:
-            return price, ""
-        age = self._seconds_since(state.get("us_exit_replace_at"))
-        if age is None or age > self._US_EXIT_REPLACE_BASIS_TTL_SEC:
-            for key in self._US_EXIT_REPLACE_MARKER_KEYS:
-                state.pop(key, None)
-            return price, ""
-        quote = self._us_fresh_quote(symbol) or self._safe_float(state.get("us_exit_replace_quote", 0), 0)
+        state = state if state is not None else {}
+        replaced = str(state.get("us_exit_replace_order", "") or "")
+        if replaced:
+            released = state.get("us_exit_released_at")
+            if released:
+                since = self._seconds_since(released)
+                fresh = since is not None and 0 <= since <= self._US_EXIT_CHAIN_SEC
+            else:  # a cancel recorded before the release stamp existed
+                age = self._seconds_since(state.get("us_exit_replace_at"))
+                fresh = age is not None and age <= self._US_EXIT_REPLACE_BASIS_TTL_SEC
+            if not fresh:
+                for key in self._US_EXIT_REPLACE_MARKER_KEYS:
+                    state.pop(key, None)
+                replaced = ""
+        cancel_quote = self._safe_float(state.get("us_exit_replace_quote", 0), 0) if replaced else 0.0
+        reference = cancel_quote if replaced and cancel_quote > 0 else price
+        quote = self._us_fresh_quote(symbol)
+        if quote > 0 and reference > 0 and quote < reference * self._US_EXIT_QUOTE_FLOOR:
+            floor = reference * self._US_EXIT_QUOTE_FLOOR
+            self._log_us_exit_gate(
+                "warning", symbol,
+                f"{symbol} 청산 기준가: 새 시세 ${quote:g}가 {'취소 시점 시세' if replaced else '판단가'} ${reference:g}의 "
+                f"{int(self._US_EXIT_QUOTE_FLOOR * 100)}% 아래라 다른 거래소의 오래된 체결가일 수 있어 하한 ${floor:.4g}를 기준으로 냅니다.")
+            quote = floor
+        if not quote and replaced:
+            quote = cancel_quote
         candidates = [value for value in (price, quote) if value > 0]
-        return (min(candidates) if candidates else price), replaced
+        plan = {"basis": min(candidates) if candidates else price, "replaces": replaced, "step": 0, "started": "",
+                "shallow": False}
+        if replaced:
+            plan["step"] = max(1, self._safe_int(state.get("us_exit_replace_step", 1), 1))
+            plan["started"] = str(state.get("us_exit_replace_started", "") or "")
+            plan["shallow"] = bool(state.get("us_exit_replace_shallow"))
+        return plan
 
     # -- US close guard (MOC) ---------------------------------------------
     # 10-17: PAPER bought four inverse ETFs on Friday afternoon and the PC
@@ -6434,7 +6624,7 @@ class DomesticDaytradeEngine:
             return live_supported and spec_market == "US"
         return live_supported and spec_market != "US"
 
-    def execute_live(self, symbol, market="KS", seed=1000000, name="", strategy_id="vrev", force=False, allow_buy=True, sync_broker=True, forced_sell_qty=None, force_reason="", current_price_override=0, precomputed_status=None):
+    def execute_live(self, symbol, market="KS", seed=1000000, name="", strategy_id="vrev", force=False, allow_buy=True, sync_broker=True, forced_sell_qty=None, force_reason="", current_price_override=0, precomputed_status=None, auto_exit=False):
         if str(symbol).strip().upper() == 'SOXL' or (str(market or '').upper() == 'US' and self._is_infinite_buy_symbol(symbol, market)):
             return {'executed': False, 'submitted': False, 'action': 'INFINITE_BUY_ONLY',
                     'order_value': 0, 'message': f'{str(symbol).strip().upper()}은 무한매수 진행 종목이라 단타 주문이 잠겨 있습니다.'}
@@ -6494,7 +6684,8 @@ class DomesticDaytradeEngine:
                     "order_value": 0, "message": "같은 종목 주문 검증·체결 확인이 진행 중입니다."}
         try:
             return self._execute_live_locked(symbol, market, seed, name, strategy_id, force,
-                allow_buy, sync_broker, forced_sell_qty, force_reason, current_price_override, precomputed_status)
+                allow_buy, sync_broker, forced_sell_qty, force_reason, current_price_override, precomputed_status,
+                auto_exit=auto_exit)
         finally:
             lock.release()
 
@@ -6719,7 +6910,7 @@ class DomesticDaytradeEngine:
 
     def _execute_live_locked(self, symbol, market, seed, name, strategy_id, force,
                              allow_buy, sync_broker, forced_sell_qty, force_reason,
-                             current_price_override, precomputed_status):
+                             current_price_override, precomputed_status, auto_exit=False):
         started_at = _clock.time()
         strategy_id = self.strategy._normalize_strategy(strategy_id)
         if isinstance(precomputed_status, dict):
@@ -6897,6 +7088,11 @@ class DomesticDaytradeEngine:
         realized = 0.0
         prev_qty = self._safe_int(state.get("position_qty", 0), 0)
         prev_avg = self._safe_float(state.get("avg_price", 0), 0)
+        # auto_exit: the US exit watch and the US auto cycle (no human in the
+        # loop). Only their sells take the deep limit and the cancel/replace;
+        # the screen's signal button keeps the 1% limit (12-07 review).
+        us_auto_exit = bool(auto_exit) and not force and self._is_us_market(market)
+        us_exit_sending = False
 
         try:
             if action == "PRE_SELL_JACKPOT":
@@ -7141,17 +7337,45 @@ class DomesticDaytradeEngine:
                                 "order_value": 0, "message": f"{symbol} 장마감 보호(MOC) 주문 취소 확인 후 매도합니다."}
                     qty = min(qty, self._safe_int(state.get("position_qty", 0), 0))
                     exchange = self._us_exchange(symbol)
-                    us_basis, us_replaces = (current_price, "") if force else \
-                        self._us_exit_replace_basis(state, symbol, current_price)
-                    us_limit_price = self._us_marketable_price(us_basis, "SELL")
+                    us_shallow = False
+                    us_button_chain = False   # an exit the signal button started: 1% every round
+                    if force or not us_auto_exit:
+                        # A forced sell (deleverage, outside the cancel/replace)
+                        # or the screen's signal button: 1% under the signal
+                        # price. The button's sell is cancelled/replaced like an
+                        # automatic exit, but at 1% again (12-07 re-review).
+                        us_plan = {"basis": current_price, "replaces": "", "step": 0, "started": "", "shallow": True}
+                        us_limit_price = self._us_marketable_price(current_price, "SELL")
+                        us_shallow = us_button_chain = not force
+                    else:
+                        # Automatic exit: deep limit under the current price
+                        # (_us_exit_limit_price), deeper with each replacement.
+                        us_plan = self._us_exit_replace_basis(state, symbol, current_price)
+                        us_limit_price = self._us_exit_limit_price(us_plan["basis"], us_plan["step"])
+                        us_button_chain = us_plan["shallow"]
+                        if us_button_chain or self._us_exit_shallow(state):
+                            # A signal-button exit, or the broker refused a
+                            # deep limit's price this session: 1% under the
+                            # fresh basis.
+                            us_shallow = True
+                            us_limit_price = self._us_marketable_price(us_plan["basis"], "SELL")
+                    us_replaces = us_plan["replaces"]
+                    us_exit_sending = us_auto_exit
                     order = self._submit_order(self._broker().sell_order, symbol, qty, price=us_limit_price, order_type="MARKET", exchange=exchange, market="US", side="SELL")
+                    us_exit_sending = False  # sent: a later error is no failed send
                     fill = {"filled_price": 0, "filled_qty": 0, "status": "ACCEPTED_UNVERIFIED"}
                     for marker in self._US_EXIT_REPLACE_MARKER_KEYS:
                         state.pop(marker, None)
+                    for marker in ("us_exit_released_at", "us_exit_send_fail_count", "us_exit_send_fail_alerted"):
+                        state.pop(marker, None)  # sent: a new run of failures counts from zero
                     if us_replaces:
+                        buffer_pct = 1.0 if us_shallow else self._us_exit_buffer_pct(us_plan["step"])
+                        capped = not us_shallow and buffer_pct >= self._us_exit_buffer_cap() - 1e-9
                         self._append_runtime_log(
-                            "info", f"{symbol} {action} 재주문: 취소 확인된 주문 {us_replaces} 대신 {qty}주 · 지정가 ${us_limit_price:g} "
-                                    f"(판단가 ${current_price:g}, 현재가 기준 ${us_basis:g})",
+                            "warning" if capped else "info",
+                            f"{symbol} {action} 재주문 {us_plan['step']}회차: 취소 확인된 주문 {us_replaces} 대신 {qty}주 · "
+                            f"지정가 ${us_limit_price:g} (현재가 기준 ${us_plan['basis']:g} -{buffer_pct:g}%, 판단가 ${current_price:g})"
+                            + (" · 상한 버퍼 도달: 체결될 때까지 새 시세 기준 같은 깊이로 계속 다시 냅니다" if capped else ""),
                             symbol=symbol, strategy_id=strategy_id, market="US", dedup_sec=0)
                 else:
                     order = self._submit_order(self._broker().sell_domestic_order, symbol, qty, price=0, order_type="MARKET", market="KS", side="SELL")
@@ -7175,6 +7399,7 @@ class DomesticDaytradeEngine:
                                       "pending_sell_cancel_requested_order", "pending_sell_cancel_requested_at",
                                       "pending_sell_cancel_attempts", "pending_sell_cancel_error",
                                       "pending_sell_cancel_seen_at", "pending_sell_cancel_seen_filled",
+                                      "pending_sell_exit_step", "pending_sell_exit_started_at", "pending_sell_auto_exit",
                                       *self._US_EXIT_HOLD_KEYS):
                             state.pop(stale, None)
                         # The limit actually sent, for the exit watch's
@@ -7182,6 +7407,15 @@ class DomesticDaytradeEngine:
                         state["pending_sell_limit_price"] = us_limit_price
                         if force:
                             state["pending_sell_forced"] = True
+                        # False: an exit the screen's signal button started;
+                        # its replacements stay at 1% (_us_exit_shallow).
+                        state["pending_sell_auto_exit"] = not us_button_chain
+                        if not force:
+                            # Which step of which exit: the next replacement
+                            # goes one deeper (not a button exit); the
+                            # unfilled alert counts from the exit's first order.
+                            state["pending_sell_exit_step"] = us_plan["step"]
+                            state["pending_sell_exit_started_at"] = us_plan["started"] or self._timestamp()
                         if us_replaces:
                             state["pending_sell_replaces"] = us_replaces
                     state["last_signal"] = f"{action}_PENDING"
@@ -7302,6 +7536,7 @@ class DomesticDaytradeEngine:
             sent_unknown = self._record_buy_sent_unknown(state, market, action, qty, current_price, order, e,
                                                          strategy_id=strategy_id, reason=signal.get("reason", ""))
             rejection = self._order_rejection_kind(error_message)
+            us_exit_alert = self._us_exit_send_failed(state, symbol, action, error_message) if us_exit_sending else ""
             if rejection == "symbol" and str(action).startswith("BUY"):
                 state["buy_blocked_date"] = self._now().strftime("%Y-%m-%d")
                 state["buy_blocked_reason"] = error_message[:200]
@@ -7331,6 +7566,8 @@ class DomesticDaytradeEngine:
                 market=market,
             )
             self._append_runtime_log("error", f"{symbol} 주문 실패: {error_message}", symbol=symbol, strategy_id=strategy_id, meta=self._compact_runtime_meta(status, {"failed_action": action, "order_value": order_value}))
+            if us_exit_alert:
+                self._notify_owner(us_exit_alert)
             if sent_unknown:
                 self._append_runtime_log(
                     "warning",
@@ -7345,6 +7582,33 @@ class DomesticDaytradeEngine:
                 "action": action,
                 "order_value": 0,
             }
+
+    def _us_exit_send_failed(self, state, symbol, action, error_message):
+        """Book a failed send of an automatic US exit (12-07 order-safety
+        review). The retry keeps the existing sell cooldown. A price-looking
+        rejection (_us_price_rejection) turns this symbol's automatic exits
+        back to the 1% limit for the rest of the session. Returns the owner
+        alert to send once the same exit failed _US_EXIT_SEND_FAIL_ALERT times
+        in a row ("" otherwise); a sent order resets the count."""
+        failures = self._safe_int(state.get("us_exit_send_fail_count", 0), 0) + 1
+        state["us_exit_send_fail_count"] = failures
+        if state.get("us_exit_replace_order") and state.get("us_exit_released_at"):
+            # Still the same exit while its sends fail (12-07 re-review): the
+            # _US_EXIT_CHAIN_SEC window runs from the last attempt, so the
+            # step and the unfilled-alert clock carry on.
+            state["us_exit_released_at"] = self._timestamp()
+        price_reject = self._us_price_rejection(error_message)
+        if price_reject:
+            state["us_exit_price_reject_day"] = self._us_session_date(self._now().replace(tzinfo=None))
+            self._log_us_exit_gate("warning", symbol,
+                                   f"{symbol} {action} 깊은 지정가가 가격 사유로 거부된 것으로 보여 오늘 이 종목의 자동 청산은 "
+                                   f"기준가 -1% 지정가로 다시 냅니다: {str(error_message)[:160]}")
+        if failures < self._US_EXIT_SEND_FAIL_ALERT or state.get("us_exit_send_fail_alerted"):
+            return ""
+        state["us_exit_send_fail_alerted"] = True
+        tail = " 가격 사유로 보여 -1% 지정가로 바꿔 다시 냅니다." if price_reject or state.get("us_exit_price_reject_day") else ""
+        return (f"{symbol} {action} 청산 매도가 {failures}회 연속 전송에 실패했습니다: {str(error_message)[:160]}."
+                f"{tail} 실패 후 대기 시간이 지나면 계속 다시 시도합니다. 증권사 화면을 확인해 주세요.")
 
     def _record_buy_sent_unknown(self, state, market, action, qty, price, order, error, strategy_id="vrev", reason=""):
         """Leave an order row for a domestic buy that may have reached KIS
@@ -7393,6 +7657,21 @@ class DomesticDaytradeEngine:
                    and not (flat_at and str((row or {}).get("timestamp", "") or "") < flat_at)
                    for row in list(state.get("orders", []) or []))
 
+    def _exit_watch_switch_on(self, target_market):
+        """The market's auto switch and its exit-watch switch (OFF = no action)."""
+        if self._is_us_market(target_market):
+            modern = str(self._config("daytrade_us_exit_watch_enabled", "")).lower()
+            legacy = str(self._config("us_daytrade_exit_watch_enabled", "")).lower()
+            if modern in ("true", "false"):
+                exit_enabled = modern == "true"
+            elif legacy in ("true", "false"):
+                exit_enabled = legacy == "true"
+            else:
+                exit_enabled = True
+            return self.auto_enabled(market="US") and exit_enabled
+        exit_enabled = str(self._config("daytrade_exit_watch_enabled", "true") or "true").lower() == "true"
+        return self.auto_enabled(market="KS") and exit_enabled
+
     def execute_exit_watch(self, requested_seed=0, market="ALL"):
         def _disabled_result(message):
             return {
@@ -7409,19 +7688,7 @@ class DomesticDaytradeEngine:
         if self._feature_enabled() is False:
             return _disabled_result("단타 기능이 관리자 설정에서 비활성화되어 자동청산 감시를 실행하지 않습니다.")
 
-        def _market_exit_watch_enabled(target_market):
-            if self._is_us_market(target_market):
-                modern = str(self._config("daytrade_us_exit_watch_enabled", "")).lower()
-                legacy = str(self._config("us_daytrade_exit_watch_enabled", "")).lower()
-                if modern in ("true", "false"):
-                    exit_enabled = modern == "true"
-                elif legacy in ("true", "false"):
-                    exit_enabled = legacy == "true"
-                else:
-                    exit_enabled = True
-                return self.auto_enabled(market="US") and exit_enabled
-            exit_enabled = str(self._config("daytrade_exit_watch_enabled", "true") or "true").lower() == "true"
-            return self.auto_enabled(market="KS") and exit_enabled
+        _market_exit_watch_enabled = self._exit_watch_switch_on
 
         market_label = str(market or "ALL").upper()
         if market_label in ["ALL", "BOTH", "*"]:
@@ -10084,7 +10351,8 @@ class DomesticDaytradeEngine:
 
             before_seed = remaining_seed_krw
             try:
-                outcome = self.execute_live(symbol, market=market, seed=allocation_seed, name=item.get("name", ""), strategy_id=strategy_id)
+                outcome = self.execute_live(symbol, market=market, seed=allocation_seed, name=item.get("name", ""), strategy_id=strategy_id,
+                                            auto_exit=True)
                 action = str(outcome.get("action", "") or outcome.get("status", {}).get("signal", {}).get("action", "HOLD"))
                 order_value = self._safe_float(outcome.get("order_value", 0), 0)
                 runtime_payload = outcome.get("status", {}).get("runtime", {}) or {}
@@ -10235,6 +10503,7 @@ class DomesticDaytradeEngine:
                     allow_buy=False,
                     sync_broker=False,
                     current_price_override=self._safe_float(item.get("current_price", 0), 0),
+                    auto_exit=True,
                 )
                 if outcome.get("executed"):
                     executed_count += 1

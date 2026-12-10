@@ -80,6 +80,7 @@ class _Base(unittest.TestCase):
             self._live()
         states = {"SMX.US": state} if state is not None else {}
         states.update(others or {})
+        configs = {"daytrade_us_auto_enabled": "true", **(configs or {})}   # the exit watch's switch is on
         engine, saved = _engine_with_state(states, [], configs=configs)
         engine.struct.live_data_scope = "acct-test"
         self.saved = saved
@@ -157,9 +158,10 @@ class _Base(unittest.TestCase):
         self.assertIn("pending_sell_cancel_seen_at", self.state())
         return self.sync(16)
 
-    def resell(self, signal_price, action="SELL_STOP_LOSS", qty=159):
+    def resell(self, signal_price, action="SELL_STOP_LOSS", qty=159, auto_exit=True):
         """The next exit-watch pass: the strategy's exit signal at the
-        balance price (current_price_override), through execute_live."""
+        balance price (current_price_override), through execute_live.
+        auto_exit=False: the screen's signal button (us_execute_live)."""
         engine = self.engine
         state = self.state()
         status = dict(state=state, signal=dict(action=action, order_qty=qty, current_price=signal_price,
@@ -171,15 +173,17 @@ class _Base(unittest.TestCase):
         store.pop(key, None)  # a halt left by another test must not block this sell
         with patch.object(daytrade_engine, "_PAPER_MODE", True), patch.object(daytrade_engine, "_PAPER_CONTINUOUS", True):
             return engine.execute_live("SMX", market="US", seed=1000, strategy_id="us_premarket", allow_buy=False,
-                                       sync_broker=False, current_price_override=signal_price, precomputed_status=status)
+                                       sync_broker=False, current_price_override=signal_price, precomputed_status=status,
+                                       auto_exit=auto_exit)
 
 
 class SmxReplayTests(_Base):
     def test_exit_above_the_market_is_cancelled_then_resold_at_the_current_price(self):
         cases = (
             # order, placed, decision, action, quote at cancel, quote at resell, new limit
-            ("0000035699", STOP_PLACED, 4.0201, "SELL_STOP_LOSS", 3.58, 3.52, 3.48),
-            ("0000040374", FLAT_PLACED, 4.7589, "SELL_FULL", 4.50, 4.48, 4.44),
+            # (12-07: the replacement is the first deeper step, 8% under the quote)
+            ("0000035699", STOP_PLACED, 4.0201, "SELL_STOP_LOSS", 3.58, 3.52, 3.24),
+            ("0000040374", FLAT_PLACED, 4.7589, "SELL_FULL", 4.50, 4.48, 4.12),
         )
         for order_no, placed, decision, action, cancel_quote, resell_quote, new_limit in cases:
             with self.subTest(order_no=order_no):
@@ -223,18 +227,31 @@ class SmxReplayTests(_Base):
                 self.assertEqual(state["pending_sell_order_no"], "0000036001")
                 self.assertEqual(state["pending_sell_limit_price"], new_limit)
                 self.assertEqual(state["pending_sell_replaces"], order_no)
+                self.assertEqual(state["pending_sell_exit_step"], 1)
+                self.assertEqual(state["pending_sell_exit_started_at"], placed)   # the same exit
                 self.assertFalse([k for k in state if k.startswith("us_exit_replace_") and k not in
-                                  ("us_exit_replace_day", "us_exit_replace_count")])
+                                  ("us_exit_replace_day", "us_exit_replace_count", "us_exit_replace_last_at")])
                 self.assertEqual(state["us_exit_replace_count"], 1)
                 self.assertTrue(any("재주문" in message for _level, message in self.logs))
 
-    def test_an_ordinary_exit_keeps_the_signal_price(self):
-        self._engine(_smx(pending_sell_order_no="", pending_sell_type="", orders=[]), quote=3.0)
-        self.assertTrue(self.resell(4.0201).get("submitted"))
-        self.broker.sell_order.assert_called_once_with("SMX", 159, price=3.98, order_type="MARKET", exchange="NASD")
-        self.broker.get_current_price.assert_not_called()
-        self.assertEqual(self.state()["pending_sell_limit_price"], 3.98)
-        self.assertNotIn("pending_sell_replaces", self.state())
+    def test_a_first_exit_goes_out_5pct_under_the_lower_of_signal_and_quote(self):
+        # 12-07: a first automatic exit is a deep limit, 5% under the lower of
+        # the signal price and a fresh quote; a failed quote keeps the signal.
+        # A quote under 90% of the signal price is suspect (another
+        # exchange's stale last): logged, and the basis stops at 90% of the
+        # signal price (12-07 re-review: clamped, not dropped).
+        for quote, limit, suspect in ((3.70, 3.52, False), (3.0, 3.44, True), (4.50, 3.82, False),
+                                      (TimeoutError("quote timeout"), 3.82, False), (0.0, 3.82, False)):
+            with self.subTest(quote=quote):
+                self._engine(_smx(pending_sell_order_no="", pending_sell_type="", orders=[]), quote=quote)
+                self.assertTrue(self.resell(4.0201).get("submitted"))
+                self.broker.sell_order.assert_called_once_with("SMX", 159, price=limit, order_type="MARKET", exchange="NASD")
+                state = self.state()
+                self.assertEqual((state["pending_sell_limit_price"], state["pending_sell_exit_step"]), (limit, 0))
+                self.assertEqual(state["pending_sell_exit_started_at"], self.clock[0].strftime("%Y-%m-%d %H:%M:%S"))
+                self.assertIs(state["pending_sell_auto_exit"], True)
+                self.assertNotIn("pending_sell_replaces", state)
+                self.assertEqual(any("오래된 체결가" in message for _level, message in self.logs), suspect)
 
     def test_a_new_exit_starts_without_an_earlier_orders_fields(self):
         stale = dict(pending_sell_order_no="", pending_sell_type="", orders=[], pending_sell_forced=True,
@@ -326,7 +343,7 @@ class PartialFillTests(_Base):
         self.assertTrue(any("남은 100주" in message for _level, message in self.logs))
         self.quote = 3.52
         self.assertTrue(self.resell(4.0201).get("submitted"))
-        self.broker.sell_order.assert_called_once_with("SMX", 100, price=3.48, order_type="MARKET", exchange="NASD")
+        self.broker.sell_order.assert_called_once_with("SMX", 100, price=3.24, order_type="MARKET", exchange="NASD")
 
     def test_a_cancelled_row_with_a_partial_fill_books_it_too(self):
         self._engine(_smx(), rows=[_row("PARTIAL", filled=59, price=3.97)], held=100)
@@ -408,37 +425,67 @@ class CapTests(_Base):
         self.assertEqual(self.state()["pending_sell_order_no"], "0000035699")
         self.assertTrue(any("더 요청하지 않습니다" in message for _level, message in self.logs))
 
-    def test_replacements_per_symbol_per_session_stop_at_the_cap(self):
-        cap = ENGINE._US_EXIT_REPLACE_MAX_PER_DAY
-        self._engine(_smx(us_exit_replace_day="2026-12-04", us_exit_replace_count=cap))
-        self.assertEqual(self.at(0), "replace_capped")
-        self.broker.get_current_price.assert_not_called()
-        self.broker.cancel_overseas_order.assert_not_called()
-        # A previous session's count does not carry over.
-        self._engine(_smx(us_exit_replace_day="2026-12-03", us_exit_replace_count=cap))
+    def test_no_daily_cap_and_one_owner_alert_at_ten(self):
+        # 12-07: the daily cap of 4 is gone; the tenth replacement of a
+        # session alerts the owner once and the exit goes on.
+        sent = []
+        self._engine(_smx(us_exit_replace_day="2026-12-04", us_exit_replace_count=9))
+        self.engine._notify_owner = lambda text: sent.append(text) or True
+        self.assertEqual(self.request_cancel(), "cancel_requested")
+        self.assertEqual(self.state()["us_exit_replace_count"], 10)
+        self.assertEqual(len([t for t in sent if "10회" in t]), 1)
+        sent.clear()
+        self._engine(_smx(us_exit_replace_day="2026-12-04", us_exit_replace_count=50,
+                          us_exit_replace_count_alerted="2026-12-04"))
+        self.engine._notify_owner = lambda text: sent.append(text) or True
+        self.assertEqual(self.request_cancel(), "cancel_requested")
+        self.assertEqual(self.state()["us_exit_replace_count"], 51)
+        self.assertEqual(sent, [])
+        # A previous session's count starts over.
+        self._engine(_smx(us_exit_replace_day="2026-12-03", us_exit_replace_count=50))
         self.assertEqual(self.request_cancel(), "cancel_requested")
         self.assertEqual((self.state()["us_exit_replace_day"], self.state()["us_exit_replace_count"]), ("2026-12-04", 1))
 
-    def test_loop_of_stuck_replacements_ends_at_the_daily_cap(self):
-        cap = ENGINE._US_EXIT_REPLACE_MAX_PER_DAY
+    def test_a_falling_stock_is_chased_deeper_without_a_cap(self):
+        """The market keeps falling 5% under every limit: each replacement
+        goes out from the new quote one step deeper (8, 12, then 15% and 15%
+        on), and nothing stops it after 4 or 10 rounds."""
+        cycles = 11
         self._engine(_smx())
-        for cycle in range(cap + 1):
+        sent = []
+        self.engine._notify_owner = lambda text: sent.append(text) or True
+        buffers = []
+        for cycle in range(cycles):
             order_no = self.state()["pending_sell_order_no"]
             limit = self.state().get("pending_sell_limit_price", 3.98)
             self.rows = [_row(order_no=order_no.lstrip("0"), order_price=limit)]
-            self.quote = round(limit * 0.95, 2)  # the market keeps falling under each limit
-            outcome = self.request_cancel() if cycle < cap else self.at(0)
-            if cycle == cap:
-                self.assertEqual(outcome, "replace_capped")
-                break
-            self.assertEqual(outcome, "cancel_requested")
+            self.quote = self.engine._round_usd_price(limit * 0.95)  # under each limit
+            self.assertEqual(self.request_cancel(), "cancel_requested", cycle)
             self.assertEqual(self.confirm_cancel([_row("CANCELLED", order_no=order_no.lstrip("0"))]), "cancelled")
             self.broker.sell_order.return_value = {"order_no": f"00000370{cycle:02d}"}
             self.assertTrue(self.resell(4.0201).get("submitted"))
+            state = self.state()
+            self.assertEqual(state["pending_sell_exit_step"], cycle + 1)
+            self.assertEqual(state["pending_sell_exit_started_at"], STOP_PLACED)
+            sent_limit = self.broker.sell_order.call_args.kwargs["price"]
+            buffers.append(round((1 - sent_limit / self.quote) * 100))
+            self.assertLess(sent_limit, self.quote)                    # under the market: fills at the bid
             self.clock[0] += datetime.timedelta(seconds=61)
-        self.assertEqual(self.broker.cancel_overseas_order.call_count, cap)
-        self.assertEqual(self.broker.sell_order.call_count, cap)
-        self.assertEqual(self.state()["pending_sell_order_no"], f"00000370{cap - 1:02d}")  # the last one rests
+        self.assertEqual(buffers[:4], [8, 12, 15, 15])
+        self.assertTrue(all(b == 15 for b in buffers[2:]), buffers)
+        self.assertEqual(self.broker.cancel_overseas_order.call_count, cycles)
+        self.assertEqual(self.broker.sell_order.call_count, cycles)
+        self.assertEqual(self.state()["pending_sell_order_no"], f"00000370{cycles - 1:02d}")
+        self.assertEqual(len([t for t in sent if "10회" in t]), 1)         # the runaway alert, once
+        self.assertEqual(len([t for t in sent if "체결되지 않았습니다" in t]), 1)  # the unfilled alert, once per exit
+        self.assertTrue(any(level == "warning" and "상한 버퍼 도달" in message for level, message in self.logs))
+
+    def test_cancels_of_one_symbol_keep_a_minimum_gap(self):
+        self._engine(_smx(us_exit_replace_last_at=_when(STOP_PLACED, 50).strftime("%Y-%m-%d %H:%M:%S")))
+        self.assertEqual(self.at(0), "replace_gap")                     # 16 s after the last cancel
+        self.broker.get_current_price.assert_not_called()
+        self.assertEqual(self.at(14), "below_limit")                    # 30 s on
+        self.assertEqual(self.at(10), "cancel_requested")
 
 
 class GuardTests(_Base):
@@ -453,17 +500,19 @@ class GuardTests(_Base):
                 self.broker.get_current_price.assert_not_called()
 
     def test_young_orders_and_marketable_limits_are_left_alone(self):
-        self._engine(_smx(), now=_when(STOP_PLACED, 30))
+        # 12-07: 20 s for the order, then 10 s of quotes under the limit.
+        self._engine(_smx(), now=_when(STOP_PLACED, 10))
         self.assertEqual(self.at(0), "young")
+        self.assertEqual(self.at(9), "young")
         self.broker.get_current_price.assert_not_called()
-        self.assertEqual(self.at(30), "below_limit")
+        self.assertEqual(self.at(1), "below_limit")
         self.quote = 3.98                                    # back at the limit
-        self.assertEqual(self.at(15), "marketable")
+        self.assertEqual(self.at(5), "marketable")
         self.assertNotIn("pending_sell_below_limit_since", self.state())
         self.quote = 3.58
-        self.assertEqual(self.at(15), "below_limit")         # the 30 s count starts over
-        self.assertEqual(self.at(15), "below_limit")
-        self.assertEqual(self.at(16), "cancel_requested")
+        self.assertEqual(self.at(5), "below_limit")          # the 10 s count starts over
+        self.assertEqual(self.at(9), "below_limit")
+        self.assertEqual(self.at(1), "cancel_requested")
 
     def test_a_below_limit_clock_from_another_session_starts_over(self):
         for since in ("2026-12-04 05:50:00",    # 15:50 ET the day before (a carried order)
@@ -562,7 +611,7 @@ class ExitWatchHookTests(_Base):
         engine.active_positions = lambda **_k: [{"symbol": "SMX", "market": "US", "strategy_id": "us_premarket",
                                                  "position_qty": 159, "current_price": 4.0201}]
         engine._us_exit_replace_check = lambda symbol: calls.append(("check", symbol)) or "cancel_requested"
-        engine.execute_live = lambda symbol, **kw: calls.append(("execute", symbol, kw["allow_buy"])) or \
+        engine.execute_live = lambda symbol, **kw: calls.append(("execute", symbol, kw["allow_buy"], kw.get("auto_exit"))) or \
             {"executed": False, "status": {"signal": {"action": "HOLD"}}}
         followup = engine._sync_unwatched_us_pending
         engine._sync_unwatched_us_pending = lambda: calls.append(("followup",)) or followup()
@@ -570,11 +619,11 @@ class ExitWatchHookTests(_Base):
 
     def test_the_check_runs_before_the_exit_and_the_followup_after_it(self):
         result, calls = self._watch(_smx())
-        self.assertEqual(calls, [("check", "SMX"), ("execute", "SMX", False), ("followup",)])
+        self.assertEqual(calls, [("check", "SMX"), ("execute", "SMX", False, True), ("followup",)])
         self.assertEqual(result["results"][0]["exit_replace"], "cancel_requested")
         self.assertEqual(result["pending_followup"]["read"], 0)   # a held, live exit is the loop's own
         result, calls = self._watch(_smx(pending_sell_order_no="", pending_sell_type=""))
-        self.assertEqual(calls, [("execute", "SMX", False), ("followup",)])
+        self.assertEqual(calls, [("execute", "SMX", False, True), ("followup",)])
 
     def test_live_exit_watch_settles_a_carried_order(self):
         # LIVE, 12-04 23:40 KST: the 05:41 SELL_FULL was carried over the
@@ -1089,16 +1138,11 @@ class ExitHoldTests(_Base):
         self.assertEqual((state["pending_sell_exit_hold_order"], state["pending_sell_exit_hold_alerted"]),
                          ("0000035699", "0000035699"))
         self.assertEqual(state["pending_sell_exit_hold_at"], saved_at)   # the same hold is not stored again
-        self.assertEqual(len(sent), 1)
-        self.assertIn("SMX 청산 보류 · 주문 0000035699", sent[0])
-
-    def test_the_daily_replace_cap_records_the_hold(self):
-        cap = ENGINE._US_EXIT_REPLACE_MAX_PER_DAY
-        self._engine(_smx(us_exit_replace_day="2026-12-04", us_exit_replace_count=cap))
-        sent = self.alerts()
-        self.assertEqual(self.at(0), "replace_capped")
-        self.assertIn(f"{cap}회 한도", self.state()["pending_sell_exit_hold_reason"])
-        self.assertEqual(len(sent), 1)
+        holds = [text for text in sent if "청산 보류" in text]
+        self.assertEqual(len(holds), 1)
+        self.assertIn("SMX 청산 보류 · 주문 0000035699", holds[0])
+        # Over 5 minutes unfilled by now: that alert went out once as well.
+        self.assertEqual(len([text for text in sent if "체결되지 않았습니다" in text]), 1)
 
     def test_a_failed_or_short_balance_alerts_once_and_the_release_clears_the_hold(self):
         self._engine(_smx())
@@ -1199,6 +1243,290 @@ class BrokerSyncMergeTests(_Base):
         self.assertEqual(states["OLD.US"]["position_qty"], 0)
         self.assertEqual((states["SMX.US"]["position_qty"], states["SMX.US"]["pending_sell_order_no"]),
                          (159, "0000035699"))
+
+
+class DeepLimitTests(_Base):
+    """12-07 (user: "deep limit, unlimited re-orders"): an automatic US exit
+    goes out 5% under the current price and each replacement deeper; no
+    daily cap; one alert when an exit stays unfilled; OFF does nothing."""
+
+    def alerts(self):
+        sent = []
+        self.engine._notify_owner = lambda text: sent.append(text) or True
+        return sent
+
+    def test_buffer_steps_cap_settings_and_tick_rounding(self):
+        self._engine(_smx())
+        engine = self.engine
+        self.assertEqual([engine._us_exit_buffer_pct(step) for step in range(6)], [5, 8, 12, 15, 15, 15])
+        self.assertEqual(engine._us_exit_limit_price(4.02, 0), 3.82)            # $1 and up: cents
+        self.assertEqual(engine._us_exit_limit_price(3.58, 1), 3.29)
+        self.assertEqual(engine._us_exit_limit_price(0.5, 0), 0.475)            # under $1: 4 decimals
+        self.assertEqual(engine._us_exit_limit_price(0.9999, 2), 0.8799)
+        self.assertEqual(engine._us_exit_limit_price(0, 0), 0.0)
+        for configs, expected in (
+            ({"daytrade_us_exit_limit_buffer_pct": "3", "daytrade_us_exit_limit_max_buffer_pct": "10"}, [3, 6, 10, 10]),
+            ({"daytrade_us_exit_limit_buffer_pct": "50", "daytrade_us_exit_limit_max_buffer_pct": "90"}, [20, 20, 20, 20]),
+            ({"daytrade_us_exit_limit_buffer_pct": "0", "daytrade_us_exit_limit_max_buffer_pct": "0.5"}, [1, 1, 1, 1]),
+            ({"daytrade_us_exit_limit_buffer_pct": "x", "daytrade_us_exit_limit_max_buffer_pct": ""}, [5, 8, 12, 15]),
+        ):
+            with self.subTest(configs=configs):
+                self._engine(_smx(), configs=configs)
+                self.assertEqual([self.engine._us_exit_buffer_pct(step) for step in range(4)], expected)
+        # Buys, forced and manual sells keep the 1% marketable limit.
+        self.assertEqual(self.engine._us_marketable_price(4.0201, "SELL"), 3.98)
+        self.assertEqual(self.engine._us_marketable_price(100.0, "BUY"), 101.0)
+
+    def test_smx_1204_stop_loss_reaches_a_fillable_price(self):
+        """12-04 23:36 KST: decision $4.02, SMX at $3.58 within the minute.
+        Old rule: $3.98, then a replacement at $3.54 after 90+ s. New rule:
+        $3.82, cancelled 30 s in, replaced at $3.29, under the market."""
+        self._engine(_smx(pending_sell_order_no="", pending_sell_type="", orders=[]),
+                     now=_when(STOP_PLACED), quote=4.02)
+        self.assertTrue(self.resell(4.0201).get("submitted"))
+        self.broker.sell_order.assert_called_once_with("SMX", 159, price=3.82, order_type="MARKET", exchange="NASD")
+        self.quote = 3.58                                      # SMX falls through the limit
+        self.rows = [_row(order_no="36001", order_price=3.82)]
+        self.assertEqual(self.at(20), "below_limit")
+        self.assertEqual(self.at(10), "cancel_requested")
+        self.broker.cancel_overseas_order.assert_called_once_with("0000036001", "SMX", 159, exchange="NASD")
+        self.broker.sell_order.assert_called_once()           # nothing more before the broker confirms
+        self.assertEqual(self.confirm_cancel([_row("CANCELLED", order_no="36001", order_price=3.82)]), "cancelled")
+        self.broker.sell_order.return_value = {"order_no": "0000036002"}
+        self.assertTrue(self.resell(4.0201).get("submitted"))
+        price = self.broker.sell_order.call_args.kwargs["price"]
+        self.assertEqual(price, 3.29)
+        self.assertLessEqual(price, 3.58)                      # under the market: fills at the bid
+        self.assertLessEqual((self.clock[0] - _when(STOP_PLACED)).total_seconds(), 70)
+        self.assertEqual(self.state()["pending_sell_replaces"], "0000036001")
+
+    def test_no_replacement_before_the_broker_confirms_the_cancel(self):
+        self._engine(_smx())
+        self.assertEqual(self.request_cancel(), "cancel_requested")
+        for seconds in (15, 30, 60):                           # still listed open
+            self.assertEqual(self.sync(seconds), "open")
+        self.assertFalse(self.resell(4.0201).get("submitted"))
+        self.rows = [_row("CANCELLED")]
+        self.assertEqual(self.sync(15), "open")                # one sighting is not enough
+        self.assertFalse(self.resell(4.0201).get("submitted"))
+        self.broker.sell_order.assert_not_called()
+        self.assertEqual(self.state()["pending_sell_order_no"], "0000035699")
+
+    def test_off_does_nothing(self):
+        for configs in ({"daytrade_us_exit_watch_enabled": "false"}, {"daytrade_us_auto_enabled": "false"},
+                        {"daytrade_us_exit_replace_enabled": "false"}):
+            with self.subTest(configs=configs):
+                self._engine(_smx(), configs=configs)
+                sent = self.alerts()
+                self.assertEqual(self.at(0), "off")
+                self.assertEqual(self.at(400), "off")
+                self.broker.get_current_price.assert_not_called()
+                self.broker.get_overseas_order_history.assert_not_called()
+                self.broker.cancel_overseas_order.assert_not_called()
+                self.assertEqual(sent, [])
+        self._engine(_smx(), configs={"daytrade_us_exit_watch_enabled": "false"})
+        self.engine._feature_enabled = lambda: True
+        self.engine._hard_locked = lambda: False
+        self.engine.us_execute_exit_watch = Mock()
+        self.engine.kr_execute_exit_watch = Mock(return_value={})
+        self.engine.execute_exit_watch(market="US")
+        self.engine.execute_exit_watch(market="ALL")
+        self.engine.us_execute_exit_watch.assert_not_called()
+
+    def test_failed_reads_are_no_evidence(self):
+        self._engine(_smx())
+        self.quote = TimeoutError("quote timeout")
+        self.assertEqual(self.at(0), "no_quote")
+        self.assertEqual(self.at(30), "no_quote")
+        self.quote = 3.58
+        self.assertEqual(self.at(0), "below_limit")
+        self.rows = TimeoutError("history timeout")
+        self.assertEqual(self.at(11), "query_failed")
+        self.broker.cancel_overseas_order.assert_not_called()
+        self.assertNotIn("us_exit_replace_order", self.state())
+        self.assertEqual(self.state()["pending_sell_order_no"], "0000035699")
+        self.broker.sell_order.assert_not_called()
+
+    def test_unfilled_exit_alerts_once(self):
+        # A limit at or under the quote rests (a halt, an empty book): never
+        # cancelled, but after 5 minutes of regular session the owner hears once.
+        self._engine(_smx(pending_sell_limit_price=3.82, pending_sell_exit_step=0,
+                          pending_sell_exit_started_at=STOP_PLACED), quote=4.0)
+        sent = self.alerts()
+        self.assertEqual(self.at(0), "marketable")
+        self.assertEqual(self.at(200), "marketable")                    # 266 s
+        self.assertEqual(sent, [])
+        self.assertEqual(self.at(40), "marketable")                     # 306 s
+        self.assertEqual(len(sent), 1)
+        self.assertIn("5분째 체결되지 않았습니다", sent[0])
+        self.assertIn("-5%", sent[0])
+        self.assertEqual(self.state()["us_exit_replace_alerted_for"], STOP_PLACED)
+        self.assertEqual(self.at(600), "marketable")
+        self.assertEqual(len(sent), 1)
+        self.broker.cancel_overseas_order.assert_not_called()
+        self.broker.sell_order.assert_not_called()
+
+    # -- 12-07 order-safety review -----------------------------------------
+
+    def cancelled_exit(self, cancel_quote=3.58):
+        """SMX stop-loss 0000035699 cancelled above the market and released."""
+        self._engine(_smx(), quote=cancel_quote)
+        self.assertEqual(self.request_cancel(), "cancel_requested")
+        self.assertEqual(self.confirm_cancel([_row("CANCELLED")]), "cancelled")
+        self.assertIn("us_exit_released_at", self.state())
+
+    def test_a_signal_button_sell_is_replaced_at_1pct_and_alerts(self):
+        """12-07 re-review: a button sell left resting above a falling market
+        blocked the exit watch's stop-loss. It is cancelled and sent again
+        like an automatic exit, but at 1% under the fresh quote every round,
+        never the deep steps; the 5-minute alert covers it too."""
+        self._engine(_smx(pending_sell_order_no="", pending_sell_type="", orders=[]), now=_when(STOP_PLACED), quote=4.02)
+        sent = self.alerts()
+        self.assertTrue(self.resell(4.0201, auto_exit=False).get("submitted"))
+        self.broker.sell_order.assert_called_once_with("SMX", 159, price=3.98, order_type="MARKET", exchange="NASD")
+        self.broker.get_current_price.assert_not_called()                 # the button prices from its signal
+        state = self.state()
+        self.assertEqual((state["pending_sell_auto_exit"], state["pending_sell_exit_step"]), (False, 0))
+        limits = [3.98]
+        for round_no, (fall_to, resell_quote, expected) in enumerate(((3.58, 3.52, 3.48), (3.30, 3.30, 3.27)), 1):
+            order_no = self.state()["pending_sell_order_no"]
+            self.quote = fall_to
+            self.rows = [_row(order_no=order_no.lstrip("0"), order_price=limits[-1])]
+            self.assertEqual(self.at(20), "below_limit")
+            self.assertEqual(self.at(10), "cancel_requested")
+            self.assertTrue(any("-1% 지정가로 다시" in message for _level, message in self.logs))
+            self.assertEqual(self.confirm_cancel([_row("CANCELLED", order_no=order_no.lstrip("0"))]), "cancelled")
+            self.quote = resell_quote
+            self.broker.sell_order.return_value = {"order_no": f"00000360{round_no + 1:02d}"}
+            self.assertTrue(self.resell(4.0201).get("submitted"))             # the exit watch sends the rest
+            limits.append(self.broker.sell_order.call_args.kwargs["price"])
+            state = self.state()
+            self.assertEqual(limits[-1], expected)                             # 1% under the fresh quote
+            self.assertEqual((state["pending_sell_auto_exit"], state["pending_sell_exit_step"]), (False, round_no))
+            self.assertEqual(state["pending_sell_exit_started_at"], STOP_PLACED)
+        self.assertEqual(sent, [])
+        self.quote = 3.27                                                      # resting at its limit
+        self.rows = [_row(order_no="36003", order_price=3.27)]
+        self.at(200)                                                           # past 5 minutes since the button
+        self.assertEqual(len(sent), 1)
+        self.assertIn("체결되지 않았습니다", sent[0])
+        self.assertIn("-1%", sent[0])
+
+    def test_unfilled_alert_reaches_sells_the_check_does_not_replace(self):
+        for extra, expected in ((dict(pending_sell_type="SELL_MANUAL_NOW"), 1), (dict(pending_sell_forced=True), 1),
+                                (dict(pending_sell_type="SELL_MOC"), 0)):
+            with self.subTest(extra=extra):
+                self._engine(_smx(**extra))
+                sent = self.alerts()
+                self.assertEqual(self.at(300), "none")
+                self.assertEqual(len(sent), expected)
+                self.broker.cancel_overseas_order.assert_not_called()
+
+    def test_failed_sends_keep_the_exit_chain_open(self):
+        self.cancelled_exit()
+        self.broker.sell_order.side_effect = RuntimeError("매도 주문 실패 [SMX]: 시스템 점검 중입니다 (rt_cd=1)")
+        for _ in range(5):                                                     # 5 x 31 s > the 120 s window
+            self.assertFalse(self.resell(4.0201).get("submitted"))
+            self.clock[0] += datetime.timedelta(seconds=31)
+        self.broker.sell_order.side_effect = None
+        self.quote = 3.52
+        self.assertTrue(self.resell(4.0201).get("submitted"))
+        state = self.state()
+        self.assertEqual(state["pending_sell_exit_step"], 1)                   # still the next step
+        self.assertEqual(state["pending_sell_replaces"], "0000035699")
+        self.assertEqual(state["pending_sell_exit_started_at"], STOP_PLACED)
+        self.assertEqual(self.broker.sell_order.call_args.kwargs["price"], 3.24)
+
+    def test_live_caps_at_10pct_by_default_paper_at_15(self):
+        for paper, configs, expected in ((False, None, [5, 8, 10, 10]), (True, None, [5, 8, 12, 15]),
+                                         (False, {"daytrade_us_exit_limit_max_buffer_pct": "20"}, [5, 8, 12, 17, 20])):
+            with self.subTest(paper=paper, configs=configs), patch.object(daytrade_engine, "_PAPER_MODE", paper):
+                self._engine(_smx(), configs=configs)
+                self.assertEqual([self.engine._us_exit_buffer_pct(step) for step in range(len(expected))], expected)
+
+    def test_failed_sends_alert_once_and_a_price_rejection_goes_back_to_1pct(self):
+        self._engine(_smx(pending_sell_order_no="", pending_sell_type="", orders=[]), quote=4.02)
+        sent = self.alerts()
+        tail = " (rt_cd=1, CANO=x, ACNT_PRDT_CD=01, exchange=NASD, qty=159, price=3.82, ord_dvsn=00, tr_id=VTTT1001U, is_real=False)"
+        # The "price=" kis_api appends is not the broker's reason.
+        self.broker.sell_order.side_effect = RuntimeError("매도 주문 실패 [SMX]: 시스템 점검 중입니다" + tail)
+        prices = []
+        for attempt in range(2):
+            self.assertFalse(self.resell(4.0201).get("submitted"))
+            prices.append(self.broker.sell_order.call_args.kwargs["price"])
+            self.clock[0] += datetime.timedelta(seconds=31)            # the existing sell cooldown
+        self.assertEqual(prices, [3.82, 3.82])
+        self.assertNotIn("us_exit_price_reject_day", self.state())
+        self.assertEqual(sent, [])
+        self.broker.sell_order.side_effect = RuntimeError("매도 주문 실패 [SMX]: 주문단가가 허용 범위를 벗어났습니다" + tail)
+        self.assertFalse(self.resell(4.0201).get("submitted"))      # third failure in a row
+        self.assertEqual(self.state()["us_exit_price_reject_day"], "2026-12-04")
+        self.assertEqual(len(sent), 1)
+        self.assertIn("3회 연속 전송에 실패", sent[0])
+        self.assertIn("-1%", sent[0])
+        self.assertFalse(self.resell(4.0201).get("submitted"))      # inside the cooldown: nothing sent
+        self.assertEqual(self.broker.sell_order.call_count, 3)
+        self.clock[0] += datetime.timedelta(seconds=31)
+        self.assertFalse(self.resell(4.0201).get("submitted"))
+        self.assertEqual(self.broker.sell_order.call_args.kwargs["price"], 3.98)   # 1% under the basis
+        self.assertEqual(len(sent), 1)                               # one alert per run of failures
+        self.broker.sell_order.side_effect = None
+        self.clock[0] += datetime.timedelta(seconds=31)
+        self.assertTrue(self.resell(4.0201).get("submitted"))
+        self.assertEqual(self.broker.sell_order.call_args.kwargs["price"], 3.98)
+        state = self.state()
+        self.assertNotIn("us_exit_send_fail_count", state)
+        self.assertNotIn("us_exit_send_fail_alerted", state)
+        self.assertTrue(any("가격 사유로 거부" in message for _level, message in self.logs))
+
+    def test_price_rejection_markers(self):
+        for message, expected in (("매도 주문 실패 [SMX]: 주문단가를 확인하세요 (rt_cd=1, price=3.82)", True),
+                                  ("매도 주문 실패 [SMX]: 호가 범위 오류 (rt_cd=1)", True),
+                                  ("매도 주문 실패 [SMX]: Limit price is too far from market (rt_cd=1)", True),
+                                  ("매도 주문 실패 [SMX]: 주문가능수량을 초과했습니다 (rt_cd=1, price=3.82)", False),
+                                  ("Read timed out", False)):
+            with self.subTest(message=message):
+                self.assertEqual(ENGINE._us_price_rejection(message), expected)
+
+    def test_a_replacement_basis_has_a_floor_at_90pct_of_the_cancel_quote(self):
+        for resell_quote, limit, suspect in ((3.0, 2.96, True), (3.30, 3.04, False)):   # 3.0 -> 3.222 floor
+            with self.subTest(resell_quote=resell_quote):
+                self.cancelled_exit(cancel_quote=3.58)
+                self.quote = resell_quote
+                self.assertTrue(self.resell(4.0201).get("submitted"))
+                self.assertEqual(self.broker.sell_order.call_args.kwargs["price"], limit)
+                self.assertEqual(self.state()["pending_sell_exit_step"], 1)
+                self.assertEqual(any("오래된 체결가" in message for _level, message in self.logs), suspect)
+
+    def test_a_new_exit_signal_after_the_chain_window_starts_over(self):
+        self.cancelled_exit()
+        self.clock[0] += datetime.timedelta(seconds=ENGINE._US_EXIT_CHAIN_SEC + 10)   # the signal went away and came back
+        self.quote = 3.70
+        self.assertTrue(self.resell(4.0201).get("submitted"))
+        state = self.state()
+        self.assertEqual(self.broker.sell_order.call_args.kwargs["price"], 3.52)      # 3.70 -5%: step 0 again
+        self.assertEqual(state["pending_sell_exit_step"], 0)
+        self.assertEqual(state["pending_sell_exit_started_at"], self.clock[0].strftime("%Y-%m-%d %H:%M:%S"))
+        self.assertNotIn("pending_sell_replaces", state)
+        # so the unfilled alert counts from this order, not the first one
+        sent = self.alerts()
+        self.quote = 3.30                                                             # resting under the market
+        self.rows = [_row(order_no="36001", order_price=3.52)]
+        self.at(240)
+        self.assertEqual(sent, [])
+
+    def test_pre_market_time_does_not_count_and_the_setting_applies(self):
+        placed = "2026-12-04 23:00:00"                                   # 09:00 ET
+        self._engine(_smx(placed=placed, pending_sell_limit_price=3.82), now=_when("2026-12-04 23:34:00"), quote=4.0)
+        sent = self.alerts()
+        self.assertEqual(self.at(0), "marketable")                      # 34 min placed, 4 min since the open
+        self.assertEqual(sent, [])
+        self.at(61)
+        self.assertEqual(len(sent), 1)
+        self._engine(_smx(pending_sell_limit_price=3.82), quote=4.0, configs={"daytrade_us_exit_unfilled_alert_min": "2"})
+        sent = self.alerts()
+        self.at(60)                                                     # 126 s
+        self.assertEqual(len(sent), 1)
 
 
 if __name__ == "__main__":
