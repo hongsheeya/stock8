@@ -155,7 +155,7 @@ class PaperWorkerResumeTests(unittest.TestCase):
         self.sys_ns = SimpleNamespace(argv=[])
         self.env = dict(PAPER_MODE=True, wiz=wiz, threading=threading, _os=os, _sys=self.sys_ns,
                         _PAPER_WORKER_OWNER_KEY='paper_worker_owner_user_id',
-                        Struct=SimpleNamespace(_worker_lock=threading.Lock()))
+                        Struct=SimpleNamespace(_worker_lock=threading.Lock()), _STRUCT_WORKER_LOCK=threading.Lock())
         exec(compile(ast.Module(body=methods, type_ignores=[]), str(source), 'exec'), self.env)
         self.live_calls = []
 

@@ -38,7 +38,7 @@ class WorkerPaths(unittest.TestCase):
             return trading
         scope = {'registry': {'jobs': {('test', job): state}},
                  'wiz': NS(server=NS(app=NS(flask=app))), 'Struct': initialize,
-                 '_kst_now': lambda: datetime.datetime(2026, 10, 2, 10), 'time': NS(sleep=stop)}
+                 '_kst_now': lambda: datetime.datetime(2026, 10, 2, 10), 'time': NS(sleep=stop, time=lambda: 1000.0)}
         exec(compile(ast.Module(body=[fn], type_ignores=[]), '<worker-test>', 'exec'), scope)
         with self.assertRaises(StopIterationTest): scope['account_job']('test', 'test-owner', job)
         state['observed_statuses'] = [row['status'] for row in sleeps]
