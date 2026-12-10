@@ -1,0 +1,49 @@
+name: tests
+
+# Unit tests on every pull request and on main. The suite runs offline: no
+# KIS, broker keys, runtime data/ or secrets are used (the one test that
+# reads a LIVE ledger copy skips without STOCK8_LIVE_LEDGER_COPY).
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unittest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # The engines read KST wall-clock times; match the trading host.
+      TZ: Asia/Seoul
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # test_ks_entry_gate_and_archive compares against an older engine
+          # via `git show <commit>:...`; a shallow clone would skip it.
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        # oic / python3-saml are optional portal login backends (python3-saml
+        # needs the xmlsec C library); no test imports them.
+        run: |
+          grep -v -E '^(oic|python3-saml)' requirements.txt > "$RUNNER_TEMP/requirements-ci.txt"
+          python -m pip install --upgrade pip
+          python -m pip install -r "$RUNNER_TEMP/requirements-ci.txt"
+
+      - name: Run unit tests
+        run: python -X utf8 -m unittest discover -s tests -p "test*.py"
