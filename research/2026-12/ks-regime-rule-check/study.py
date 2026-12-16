@@ -89,7 +89,10 @@ def line(label, s):
 
 
 # ------------------------------------------------------------------ actual round trips
-def load_round_trips(lane):
+def load_round_trips(lane, until=None):
+    """`until`(YYYY-MM-DD)이 있으면 그날까지의 체결만 본다.
+    다른 날 매수로 열린 잔량이 남은 채 새 매수가 오면 그 잔량은 버리고 새 왕복으로 센다.
+    (12-16 수정: 전에는 잔량에 새 매수를 이어 붙여 그 종목 이후 거래가 모두 빠졌다. PAPER 122630·114800)"""
     path = os.path.join(DATA, lane, "trading.db").replace("\\", "/")
     con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     rows = con.execute("select created, symbol, action, filled_price, filled_qty, raw_response, event_type from trade_log "
@@ -98,10 +101,15 @@ def load_round_trips(lane):
     pos = collections.defaultdict(lambda: None)
     trips, anomalies = [], collections.Counter()
     for created, sym, act, price, qty, raw, ev in rows:
+        if until and created[:10] > until:
+            continue
         j = json.loads(raw or "{}")
         ts = dt.datetime.fromisoformat(created[:19])
         cur = pos[sym]
         if act == "BUY":
+            if cur is not None and cur["entry"].date() != ts.date():
+                anomalies["이전 세션 잔량 버림"] += 1
+                cur = pos[sym] = None
             if cur is None:
                 cur = pos[sym] = {"sym": sym, "strategy": j.get("strategy_id") or "?", "name": j.get("name", ""),
                                   "qty": 0, "cost": 0.0, "proceeds": 0.0, "sold": 0, "entry": ts, "entry_px": float(price),
@@ -234,14 +242,14 @@ def hm(m):
 
 def main():
     with open(os.path.join(HERE, "PREREG.md"), "rb") as fh:
-        print("PREREG sha256:", hashlib.sha256(fh.read()).hexdigest())
+        print("PREREG sha256:", hashlib.sha256(fh.read().replace(b"\r\n", b"\n")).hexdigest())
     print("data:", DATA, "| run:", dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     rng = random.Random(20261214)
 
     # ---------------- actual
     allt = []
     for lane in ("live", "paper"):
-        trs, an = load_round_trips(lane)
+        trs, an = load_round_trips(lane, until=TODAY)
         print(f"\n[{lane.upper()}] 정상 왕복 {len(trs)}건, 제외 {dict(an)}, 기간 {min(t['day'] for t in trs)} ~ {max(t['day'] for t in trs)}")
         g = sum(t["gross_krw"] for t in trs); b = sum(t["booked"] for t in trs)
         print(f"  장부 대조: 체결가 기준 총손익(비용 전) {g:+,.0f}원 vs 장부 runtime.realized 합 {b:+,.0f}원")
@@ -297,7 +305,7 @@ def main():
 
     # ---------------- replay
     print("\n== 4. 같은 기간 재생 (보관 1분봉)")
-    days = sorted(f[:-5] for f in os.listdir(ARCH) if f.endswith(".json"))
+    days = sorted(f[:-5] for f in os.listdir(ARCH) if f.endswith(".json") and f[:-5] < TODAY)
     data = {}
     for d in days:
         b = rs.load_day(d)
