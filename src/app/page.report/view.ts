@@ -41,6 +41,7 @@ export class Component implements OnInit {
             const { code, data } = await this.api('report', { date: this.date, force: force ? 'true' : 'false' });
             if (code === 200) {
                 const sameDay = this.data?.date === data.date;
+                this.prepareRegime(data.regime_rule);
                 this.data = data;
                 this.date = data.date;
                 this.dates = data.dates || [];
@@ -95,6 +96,34 @@ export class Component implements OnInit {
         if (p.realized_missing) parts.push(`매도 ${p.realized_missing}건은 손익을 읽지 못해 합계에서 빠짐`);
         if ((p.unknown_lanes || []).length) parts.push(`확인 불가: ${p.unknown_lanes.join(', ')}`);
         return parts.join(' · ');
+    }
+
+    // ---- 국장 방향추세 규칙 추적 (data.regime_rule, built by daily_report.build_regime_rule)
+    // Rows are built once per load so the table is not rebuilt on every change detection.
+    private prepareRegime(rr: any) {
+        if (!rr) return;
+        const before = `${this.shortDate(rr.baseline_start)}~${this.shortDate(rr.baseline_end)}`;
+        const after = `${this.shortDate(rr.switch_day)}~`;
+        for (const lane of rr.lanes || []) {
+            lane.today = lane.today || [];
+            lane.open = lane.open || [];
+            lane.periods = [
+                { label: '기본 규칙 (전환 전)', range: before, days: rr.before_days, stats: lane.before },
+                { label: '10월 규칙 (전환 후)', range: after, days: rr.after_days, stats: lane.after },
+            ];
+        }
+    }
+
+    public shortDate(d: string): string {
+        if (!d) return '';
+        return `${Number(d.slice(5, 7))}/${Number(d.slice(8, 10))}`;
+    }
+
+    public pct(v: any, digits: number): string {
+        if (v === null || v === undefined || v === '') return '—';
+        const n = Number(v);
+        if (!isFinite(n)) return '—';
+        return `${n > 0 ? '+' : ''}${n.toFixed(digits)}%`;
     }
 
     public async openLaneByKey(key: string) {

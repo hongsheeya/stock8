@@ -1018,6 +1018,14 @@ def _collect_db(facts, db, mode, data_dir, uid, is_admin, day):
             usth["ledger"], usth["ledger_status"] = (ledger if isinstance(ledger, dict) else None), status
         facts["usth"] = usth
 
+    if is_admin:
+        # Its own failure is its own "조회 실패": the rest of the mode still reads.
+        try:
+            facts["regime_fills"] = _regime_fill_rows(db, day)
+        except Unavailable as exc:
+            facts["regime_fills"] = None
+            facts["regime_error"] = str(exc)
+
 
 def _read_verification(path):
     """Per-account trade_verifier ledger, read directly (Ledger.load would
@@ -2009,6 +2017,7 @@ def build_report(uid, day, *, now, is_admin, server_mode, db_paths, data_dir, de
         "server_mode": server_mode, "is_admin": bool(is_admin),
         "lanes": lanes, "counts": counts, "profit": build_profit_summary(lanes),
         "safety": safety, "market": calendar.schedule(day),
+        "regime_rule": build_regime_rule(facts, day, now, calendar, is_admin),
         "sources": {mode: {"ok": bool(facts[mode].get("ok")), "error": facts[mode].get("error", ""),
                            "own": mode == server_mode} for mode in MODES},
         "notes": notes,
@@ -2045,6 +2054,193 @@ def build_profit_summary(lanes):
             "complete": missing == 0 and not unknown,
         }
     return summary
+
+
+# ------------------------------------------- KS direction-trend rule tracking
+# From 12-15 the KS direction-trend strategy (paper_regime_trend) runs the
+# "October rule" (entry 0.5%, exit on the index back at its open, stop 2.5%,
+# start 10:00 ...) on LIVE and PAPER alike; up to 12-14 it ran the default
+# rule. The user compares the two after about 20 trading days. Each account
+# is shown on its own: the seeds differ, so won amounts are never added up
+# across accounts, and the comparison is per-trade %.
+#
+# Same arithmetic as research/2026-12/ks-regime-rule-check (study.py
+# load_round_trips): DT_KS BUY/SELL fills per symbol, oldest first, make one
+# round trip when the position returns to 0 on the day it was opened;
+# per-trade % = (sell amount - buy amount) / buy amount x 100 - 0.10
+# (round-trip cost). One difference: that script kept a symbol's open
+# quantity across days, so a November leftover that never closed (PAPER
+# 122630 four shares, 114800) swallowed every later trade of the symbol.
+# Here a buy on a later day drops such a leftover (counted as unmatched).
+REGIME_STRATEGY_ID = "paper_regime_trend"
+REGIME_RULE_SWITCH_DAY = datetime.date(2026, 12, 15)    # first session of the October rule
+REGIME_RULE_BASELINE_START = datetime.date(2026, 12, 1)  # LIVE direction trend started 12-01
+REGIME_RULE_MIN_DAYS = 20
+REGIME_ROUND_TRIP_COST_PCT = 0.10
+REGIME_MAX_ROWS = 20000
+REGIME_NAMES = {"122630": "KODEX 레버리지", "233740": "KODEX 코스닥150레버리지", "114800": "KODEX 인버스",
+                "251340": "KODEX 코스닥150선물인버스", "252670": "KODEX 200선물인버스2X"}
+_REGIME_FILL_SQL = ("created >= ? AND created < ? AND substr(event_type, 1, 6) = 'DT_KS_' "
+                    "AND action IN ('BUY', 'SELL') AND filled_qty > 0 "
+                    "AND substr(event_type, -8) != '_PENDING' AND substr(event_type, -6) != '_ERROR'")
+_REGIME_COLUMNS = ("id, created, symbol, action, order_no, filled_price, filled_qty, "
+                   "CASE WHEN json_valid(raw_response) THEN json_extract(raw_response, '$.strategy_id') END AS strategy_id, "
+                   "CASE WHEN json_valid(raw_response) THEN json_extract(raw_response, '$.name') END AS name, "
+                   "CASE WHEN json_valid(raw_response) THEN substr(json_extract(raw_response, '$.runtime.reason'), 1, 200) "
+                   "END AS reason")
+
+
+def _regime_fill_rows(db, day):
+    """This user's DT_KS fills from the baseline start through `day`."""
+    if day < REGIME_RULE_BASELINE_START:
+        return []
+    end = (day + datetime.timedelta(days=1)).isoformat()
+    return db.scoped_rows("trade_log", _REGIME_FILL_SQL, [REGIME_RULE_BASELINE_START.isoformat(), end],
+                          columns=_REGIME_COLUMNS, order="created, id", limit=REGIME_MAX_ROWS)
+
+
+def regime_round_trips(rows):
+    """(trips, open positions, unmatched counts) of DT_KS fills, oldest first.
+
+    Every strategy's fills are followed (a symbol's position is shared);
+    the caller keeps the direction-trend ones. A repeated (order_no, side)
+    row is read once, as the report's fill list does."""
+    positions, trips, unmatched, seen = {}, [], {}, set()
+
+    def note(kind, strategy):
+        if strategy == REGIME_STRATEGY_ID:
+            unmatched[kind] = unmatched.get(kind, 0) + 1
+
+    for row in rows:
+        side = str(row.get("action", "") or "").upper()
+        strategy = str(row.get("strategy_id") or "").strip()
+        symbol = str(row.get("symbol", "") or "").strip()
+        ts = _parse_ts(row.get("created"))
+        qty = _int(row.get("filled_qty"))
+        price = _float(row.get("filled_price"))
+        if side not in ("BUY", "SELL") or not symbol or ts is None or qty <= 0 or not price or price <= 0:
+            note("값을 읽을 수 없는 체결", strategy)
+            continue
+        order_no = str(row.get("order_no", "") or "").strip()
+        if order_no:
+            if (order_no, side) in seen:
+                continue
+            seen.add((order_no, side))
+        cur = positions.get(symbol)
+        if side == "BUY":
+            if cur is not None and cur["entry"].date() != ts.date():
+                note("청산 기록 없이 남은 보유", cur["strategy"])
+                cur = None
+            if cur is None:
+                cur = positions[symbol] = {"symbol": symbol, "strategy": strategy, "name": "", "entry": ts,
+                                           "qty": 0, "cost": 0.0, "proceeds": 0.0, "reason": ""}
+            cur["qty"] += qty
+            cur["cost"] += price * qty
+            cur["name"] = cur["name"] or str(row.get("name") or "").strip()
+            continue
+        if cur is None:
+            note("매수 기록 없는 매도", strategy)
+            continue
+        cur["qty"] -= qty
+        cur["proceeds"] += price * qty
+        cur["reason"] = str(row.get("reason") or "")
+        if cur["qty"] < 0:
+            note("보유보다 많은 매도", cur["strategy"])
+            positions.pop(symbol, None)
+            continue
+        if cur["qty"]:
+            continue
+        positions.pop(symbol, None)
+        if cur["entry"].date() != ts.date():
+            note("날짜를 넘긴 거래", cur["strategy"])
+            continue
+        gross = (cur["proceeds"] - cur["cost"]) / cur["cost"] * 100
+        net = gross - REGIME_ROUND_TRIP_COST_PCT
+        trips.append({"symbol": symbol, "name": cur["name"] or REGIME_NAMES.get(symbol, ""), "strategy": cur["strategy"],
+                      "day": ts.date().isoformat(), "entry": cur["entry"], "exit": ts, "gross_pct": gross,
+                      "net_pct": net, "krw": cur["proceeds"] - cur["cost"] - cur["cost"] * REGIME_ROUND_TRIP_COST_PCT / 100,
+                      "exit_reason": cur["reason"]})
+    return trips, list(positions.values()), unmatched
+
+
+def regime_stats(trips):
+    """Count, win rate, mean and sum of per-trade % (net of the cost)."""
+    rets = [t["net_pct"] for t in trips]
+    if not rets:
+        return {"n": 0, "wins": 0, "win_rate": None, "mean_pct": None, "sum_pct": None, "krw": None, "days": 0}
+    wins = sum(1 for r in rets if r > 0)
+    return {"n": len(rets), "wins": wins, "win_rate": round(wins / len(rets) * 100, 1),
+            "mean_pct": round(sum(rets) / len(rets), 3), "sum_pct": round(sum(rets), 2),
+            "krw": round(sum(t["krw"] for t in trips)), "days": len({t["day"] for t in trips})}
+
+
+def _krx_trading_days(calendar, first, last):
+    count, cur = 0, first
+    while cur <= last:
+        if not calendar.krx_closed_reason(cur):
+            count += 1
+        cur += datetime.timedelta(days=1)
+    return count
+
+
+def build_regime_rule(facts, day, now, calendar, is_admin):
+    """Direction-trend rule tracking per account (admin only, as day trading).
+
+    A lane whose fills could not be read says 조회 실패 with the reason; it
+    is never shown as 0 trades."""
+    if not is_admin:
+        return None
+    switch, base = REGIME_RULE_SWITCH_DAY, REGIME_RULE_BASELINE_START
+    before_end = switch - datetime.timedelta(days=1)
+    after_days = _krx_trading_days(calendar, switch, day) if day >= switch else 0
+    before_days = _krx_trading_days(calendar, base, min(day, before_end)) if day >= base else 0
+    result = {
+        "strategy_id": REGIME_STRATEGY_ID, "switch_day": switch.isoformat(), "baseline_start": base.isoformat(),
+        "baseline_end": before_end.isoformat(), "min_days": REGIME_RULE_MIN_DAYS,
+        "cost_pct": REGIME_ROUND_TRIP_COST_PCT, "before_days": before_days, "after_days": after_days,
+        "verdict_ready": after_days >= REGIME_RULE_MIN_DAYS,
+        "verdict_label": ("판정 가능" if after_days >= REGIME_RULE_MIN_DAYS
+                          else f"판정 전 ({after_days}/{REGIME_RULE_MIN_DAYS}거래일)"),
+        "lanes": [],
+    }
+    for mode in MODES:
+        mode_facts = facts.get(mode) or {}
+        lane = {"mode": mode, "ok": False, "error": "", "today": [], "open": [], "before": None, "after": None,
+                "notes": []}
+        result["lanes"].append(lane)
+        if not mode_facts.get("ok"):
+            lane["error"] = f"{mode} 데이터를 읽지 못했습니다: {mode_facts.get('error', '')}"
+            continue
+        if mode_facts.get("foreign"):
+            lane["error"] = FOREIGN_REASON
+            continue
+        rows = mode_facts.get("regime_fills")
+        if rows is None:
+            lane["error"] = mode_facts.get("regime_error") or "체결 기록을 읽지 못했습니다"
+            continue
+        trips, open_positions, unmatched = regime_round_trips(rows)
+        mine = [t for t in trips if t["strategy"] == REGIME_STRATEGY_ID]
+        lane["ok"] = True
+        lane["before"] = regime_stats([t for t in mine if t["day"] < switch.isoformat()])
+        lane["after"] = regime_stats([t for t in mine if t["day"] >= switch.isoformat()])
+        lane["today"] = [{"symbol": t["symbol"], "name": t["name"], "entry": t["entry"].strftime("%H:%M"),
+                          "exit": t["exit"].strftime("%H:%M"), "net_pct": round(t["net_pct"], 2),
+                          "exit_reason": clean_message(t["exit_reason"])[:80]}
+                         for t in mine if t["day"] == day.isoformat()]
+        for pos in open_positions:
+            if pos["strategy"] != REGIME_STRATEGY_ID:
+                continue
+            if pos["entry"].date() == day:
+                lane["open"].append({"symbol": pos["symbol"], "name": pos["name"] or REGIME_NAMES.get(pos["symbol"], ""),
+                                     "entry": pos["entry"].strftime("%H:%M"), "qty": pos["qty"]})
+            else:
+                unmatched["청산 기록 없이 남은 보유"] = unmatched.get("청산 기록 없이 남은 보유", 0) + 1
+        if lane["open"] and day != now.date():
+            lane["notes"].append(f"이날 청산 기록이 없는 보유 {len(lane['open'])}건은 집계에서 뺐습니다")
+        if unmatched:
+            parts = " · ".join(f"{kind} {count}건" for kind, count in sorted(unmatched.items()))
+            lane["notes"].append(f"짝이 맞지 않는 체결은 집계에서 뺐습니다: {parts}")
+    return result
 
 
 class DailyReport:

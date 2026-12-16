@@ -360,6 +360,72 @@
     color: var(--bn-muted);
 }
 
+// ---- 국장 방향추세 규칙 추적: one block per account, never summed in won
+.rp-regime .dx-card-head .dx-tag {
+    margin-left: 8px;
+}
+
+.rp-regime-lane {
+    padding: 12px 14px;
+    border: 1px solid var(--bn-hairline);
+    border-radius: 10px;
+    background: color-mix(in srgb, var(--bn-elevated) 40%, transparent);
+    min-width: 0;
+
+    h3 {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        margin: 0 0 8px;
+        font-size: 14px;
+        font-weight: 700;
+    }
+
+    td small {
+        display: block;
+        font-size: 11px;
+        color: var(--bn-muted);
+    }
+
+    .rp-sub {
+        margin-top: 12px;
+    }
+}
+
+.rp-regime-trades {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    font-size: 13px;
+
+    li {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: baseline;
+        gap: 4px 8px;
+        padding: 5px 0;
+        border-bottom: 1px solid var(--bn-hairline);
+
+        &:last-child {
+            border-bottom: 0;
+        }
+    }
+
+    small {
+        color: var(--bn-muted);
+    }
+
+    b {
+        font-weight: 700;
+        font-variant-numeric: tabular-nums;
+    }
+
+    .rp-msg {
+        flex: 1 1 100%;
+        font-size: 12px;
+    }
+}
+
 @media (max-width: 760px) {
     .rp-profit-grid {
         grid-template-columns: minmax(0, 1fr);
