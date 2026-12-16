@@ -56,6 +56,9 @@ export class Component implements OnInit, OnDestroy {
     // KS direction-trend ETFs (KODEX 레버리지/인버스 계열): listed in the lock
     // manager so LIVE can unlock them before the first entry.
     public regimeEtfs: string[] = ['122630', '233740', '252670', '114800', '251340'];
+    // Direction-trend rule values in force, each marked DB or code default
+    // (12-16: seven research settings were missing from the DB for a month).
+    public regimeRules: any = null;
     public liveOrders: any[] = [];
     public autoCycleResult: any = null;
     public executionResult: any = null;
@@ -177,6 +180,7 @@ export class Component implements OnInit, OnDestroy {
         this.strategyOptions = data.strategy_options || [];
         this.kisStatus = data.kis_status || null;
         this.workerStatus = data.worker_status || null;
+        this.regimeRules = data.regime_trend_rules || null;
         this.activePositions = data.active_positions || [];
         this.applyPositionsMeta(data);
         this.autoEnabled = data.auto_enabled === true;
@@ -1015,6 +1019,9 @@ export class Component implements OnInit, OnDestroy {
                 this.kisStatus = data.kis_status || this.kisStatus;
                 this.autoEnabled = data.auto_enabled === true;
                 this.workerStatus = data.worker_status || this.workerStatus;
+                if (data.regime_trend_rules && data.regime_trend_rules.rules) {
+                    this.regimeRules = data.regime_trend_rules;
+                }
                 const selectedPosition = this.activePositions.find((item: any) => String(item?.symbol || '') === String(this.symbol || ''));
                 if (selectedPosition) {
                     this.syncSelectedPositionCard(selectedPosition);

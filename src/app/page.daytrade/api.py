@@ -167,6 +167,16 @@ def _page_budget_status(engine, seed, force=False):
     return budget
 
 
+def _regime_trend_rules(engine):
+    """Direction-trend rule values in force and which ones fall back to the
+    code default (12-16: seven research settings had gone missing from the DB
+    for a month). Read-only; a failure only hides the card."""
+    try:
+        return engine.regime_trend_rules_status("KS")
+    except Exception as e:
+        return {"error": str(e)[:120]}
+
+
 def _recommendation_price_cap(engine, budget_status, seed):
     fallback_seed = float(seed or 0) if float(seed or 0) > 0 else 0
     base_seed = (
@@ -1109,6 +1119,7 @@ def bootstrap():
         worker_status=worker_status,
         daily_loss=daily_loss,
         max_affordable_per_share=price_cap,
+        regime_trend_rules=_regime_trend_rules(engine),
         bootstrap_light=True,
     )
 
@@ -1363,6 +1374,7 @@ def live_status():
         "max_affordable_per_share": max_affordable_per_share,
         "worker_status": worker_status,
         "recommendation": recommendation,
+        "regime_trend_rules": _regime_trend_rules(engine) if engine is not None else {},
         "is_loading": is_loading,
         "cached": False,
         "degraded": False,

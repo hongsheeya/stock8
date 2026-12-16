@@ -971,43 +971,48 @@ class DomesticDaytradeEngine:
         sides = {item.strip() for item in raw.split(",") if item.strip() in ("BULL", "BEAR")}
         return sides or {"BULL", "BEAR"}
 
-    def _regime_trend_params(self, market="KS"):
+    def _regime_trend_params(self, market="KS", config=None):
+        """The rule values in force, from the stored settings. `config` is
+        only for regime_trend_rules_status, which passes a reader that answers
+        every key with its default to show the code defaults; the signal and
+        order paths never pass it."""
+        cfg = config or self._config
         us = self._is_us_market(market)
         prefix = "daytrade_regime_trend_us_" if us else "daytrade_regime_trend_"
         return {
-            "move_pct": max(0.2, min(5.0, self._safe_float(self._config(prefix + "move_pct", "1.0"), 1.0))),
-            "stop_pct": max(0.5, min(5.0, self._safe_float(self._config(prefix + "stop_pct", "1.5"), 1.5))),
+            "move_pct": max(0.2, min(5.0, self._safe_float(cfg(prefix + "move_pct", "1.0"), 1.0))),
+            "stop_pct": max(0.5, min(5.0, self._safe_float(cfg(prefix + "stop_pct", "1.5"), 1.5))),
             # "vwap": the trend ends when the index crosses back over its VWAP.
             # "open": hold until the index is back through its day open (the
             # whole move is gone). 10-20, 60 days of 5m bars, one entry per
             # ETF per day, -2.5% stop: +63.9% vs +35.2% (H1 +53.1/+22.6, H2
             # +10.9/+12.6), worst day -11.7% vs -7.4%; last 8 days +7.7 vs +1.7.
-            "exit_mode": "open" if str(self._config(prefix + "exit_mode", "vwap") or "vwap").strip().lower() == "open" else "vwap",
+            "exit_mode": "open" if str(cfg(prefix + "exit_mode", "vwap") or "vwap").strip().lower() == "open" else "vwap",
             # KS in KST from 30 minutes after the open; US in ET likewise.
-            "start": str(self._config(prefix + "start", "10:00" if us else "09:30") or ("10:00" if us else "09:30")),
+            "start": str(cfg(prefix + "start", "10:00" if us else "09:30") or ("10:00" if us else "09:30")),
             "end": self._session_entry_end(prefix, us),
-            "cooldown_min": max(0, self._safe_int(self._config(prefix + "cooldown_min", "10"), 10)),
+            "cooldown_min": max(0, self._safe_int(cfg(prefix + "cooldown_min", "10"), 10)),
             # 10-21, a year of KIS 1m bars (2025-10-16..2026-10-20, 613 trades):
             # the 09:15 rule made +14.1% on the seed (quarters -5.6/0.0/-6.1/
             # +28.9). Entries from 10:00 and no new entries on days the index
             # gapped up >= 1%: +35.5%, max drawdown -18.9% -> -13.1%, quarters
             # -3.5/+11.5/+12.8/+11.6. Gap-up days fade after the open.
-            "skip_gap_up_pct": max(0.0, self._safe_float(self._config(prefix + "skip_gap_up_pct", "0"), 0)),
+            "skip_gap_up_pct": max(0.0, self._safe_float(cfg(prefix + "skip_gap_up_pct", "0"), 0)),
             # 10-22, same year: entries after the index had already moved more
             # than 3% from its open averaged -1.02% (25 trades, 28% wins); with
             # no entries beyond 2.5%: +54.0% -> +59.6%, max drawdown -10.9% ->
             # -7.4%, both half-years better. 0 = no cap.
-            "max_move_pct": max(0.0, self._safe_float(self._config(prefix + "max_move_pct", "0"), 0)),
+            "max_move_pct": max(0.0, self._safe_float(cfg(prefix + "max_move_pct", "0"), 0)),
             # 10-21, same year: on gap-up days the leverage side still made
             # money when it caught the morning continuation (from 09:15: +21.0%
             # on the seed over 81 trades; 09:05-09:25 starts +10.8..+21.0%;
             # from 09:30 or later ~0), while the inverse side lost. With it:
             # +33.0% -> +54.0%, max drawdown -13.9% -> -10.9%. Blank = skip.
-            "gap_up_bull_start": str(self._config(prefix + "gap_up_bull_start", "") or "").strip(),
+            "gap_up_bull_start": str(cfg(prefix + "gap_up_bull_start", "") or "").strip(),
             # A stop-loss shuts the ETF for the rest of its session (12 h covers
             # either market's day without reaching the next one).
-            "stop_block_hours": max(0, self._safe_int(self._config(prefix + "stop_block_hours", "12"), 12)),
-            "reversal_block": str(self._config(prefix + "reversal_block", "false") or "false").strip().lower() in ("1", "true", "yes", "on"),
+            "stop_block_hours": max(0, self._safe_int(cfg(prefix + "stop_block_hours", "12"), 12)),
+            "reversal_block": str(cfg(prefix + "reversal_block", "false") or "false").strip().lower() in ("1", "true", "yes", "on"),
         }
 
     def _session_entry_end(self, prefix, us):
@@ -1023,6 +1028,103 @@ class DomesticDaytradeEngine:
         value = self._hhmm_minutes(end)
         minutes = cap if value is None else min(value, cap)
         return f"{minutes // 60:02d}:{minutes % 60:02d}"
+
+    # 12-16: the seven settings the October research fixed for the KS rule.
+    # They fell out of trading_config in the 11-08/09 Windows move and the
+    # rule ran on code defaults (move 1.0, stop 1.5, exit vwap, start 09:30)
+    # for over a month unnoticed. A key missing from the DB (or stored blank)
+    # is reported as running on its code default: a runtime log line and a
+    # warning on /daytrade. Display and logging only: nothing here changes a
+    # signal or an order.
+    _REGIME_TREND_CORE_RULES = (
+        ("move_pct", "추세 기준"),
+        ("exit_mode", "청산 방식"),
+        ("stop_pct", "손절"),
+        ("start", "진입 시작"),
+        ("skip_gap_up_pct", "갭상승 쉬기"),
+        ("gap_up_bull_start", "갭상승일 롱 시작"),
+        ("max_move_pct", "추격 상한"),
+    )
+    # Last rule line written per data root and market: (session date, values).
+    _REGIME_RULES_NOTE_STATE = sys.__dict__.setdefault("_stock8_regime_rules_note", {})
+
+    @staticmethod
+    def _regime_rule_display(name, value):
+        if name == "move_pct":
+            return f"±{value:g}%"
+        if name == "stop_pct":
+            return f"-{value:g}%"
+        if name == "exit_mode":
+            return "open (지수 시가 복귀)" if value == "open" else "vwap (지수 VWAP 복귀)"
+        if name == "skip_gap_up_pct":
+            return f"{value:g}% 이상이면 쉬기" if value > 0 else "끔"
+        if name == "max_move_pct":
+            return f"{value:g}%" if value > 0 else "없음"
+        if name == "gap_up_bull_start":
+            return value or "없음 (갭상승일 쉬기)"
+        return str(value)
+
+    def regime_trend_rules_status(self, market="KS"):
+        """Read-only: the direction-trend rule values in force and, per core
+        setting, whether it came from the DB or the code default."""
+        market = "US" if self._is_us_market(market) else "KS"
+        prefix = "daytrade_regime_trend_us_" if market == "US" else "daytrade_regime_trend_"
+        applied = self._regime_trend_params(market)
+        defaults = self._regime_trend_params(market, config=lambda key, default="": default)
+        rules, missing = [], []
+        for name, label in self._REGIME_TREND_CORE_RULES:
+            key = prefix + name
+            raw = self._config(key, None)
+            from_db = raw is not None and str(raw).strip() != ""
+            if not from_db:
+                missing.append(key)
+            rules.append({
+                "name": name, "key": key, "label": label,
+                "value": applied[name], "display": self._regime_rule_display(name, applied[name]),
+                "source": "db" if from_db else "default",
+                "default_display": self._regime_rule_display(name, defaults[name]),
+            })
+        title = "방향추세(" + ("미국" if market == "US" else "국내") + ")"
+        summary = title + " 적용 규칙 · " + " · ".join(
+            f"{rule['label']} {rule['display']}[{'DB' if rule['source'] == 'db' else '기본값'}]" for rule in rules)
+        warning = ""
+        if missing:
+            warning = (f"{title} 핵심 설정 {len(missing)}개가 DB에 없어 코드 기본값으로 동작 중: "
+                       + ", ".join(f"{rule['key']}={rule['default_display']}" for rule in rules if rule["source"] == "default"))
+        return {
+            "market": market,
+            "enabled": bool(self._regime_trend_enabled(market)),
+            "rules": rules,
+            "end": applied.get("end", ""),
+            "missing_keys": missing,
+            "missing_count": len(missing),
+            "summary": summary,
+            "warning": warning,
+        }
+
+    def _note_regime_trend_rules(self, market="KS"):
+        """Log the rule values once per session day, and again when they
+        change. A failure here never reaches the auto cycle."""
+        try:
+            status = self.regime_trend_rules_status(market)
+            if not status["enabled"]:
+                return
+            market = status["market"]
+            signature = (self._regime_trend_clock(market)[0],
+                         tuple((rule["key"], str(rule["value"]), rule["source"]) for rule in status["rules"]))
+            state_key = f"{self._data_root()}|{market}"
+            if self._REGIME_RULES_NOTE_STATE.get(state_key) == signature:
+                return
+            meta = {"rules": {rule["key"]: {"value": rule["value"], "source": rule["source"]} for rule in status["rules"]},
+                    "missing_keys": status["missing_keys"]}
+            self._append_runtime_log("info", status["summary"], strategy_id=self._REGIME_TREND_STRATEGY,
+                                     meta=meta, dedup_sec=0, market=market)
+            if status["missing_keys"]:
+                self._append_runtime_log("warning", status["warning"], strategy_id=self._REGIME_TREND_STRATEGY,
+                                         meta=meta, dedup_sec=0, market=market)
+            self._REGIME_RULES_NOTE_STATE[state_key] = signature
+        except Exception:
+            pass
 
     def _regime_trend_clock(self, market="KS"):
         """(session date, HH:MM) on the market's own clock: KST for KS, ET for US."""
@@ -6354,6 +6456,8 @@ class DomesticDaytradeEngine:
                 "candidates": [],
             }
 
+        # Logging only (once a day or on change); decides nothing.
+        self._note_regime_trend_rules("KS")
         candidate_payload = self.auto_candidates(requested_seed=requested_seed, force_recommend=force_recommend, market="KS")
         self._append_runtime_log("info", "국내 단타 자동순환 시작", meta={
             "market": "KS",

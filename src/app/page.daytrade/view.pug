@@ -40,6 +40,9 @@ div(*ngIf="!loading", class="dx-page")
             strong 완료
             span {{successMessage}}
             button((click)="successMessage=''") ✕
+        div(*ngIf="regimeRules?.enabled && regimeRules?.missing_count > 0", class="dx-alert is-warn")
+            strong 방향추세 기본값 사용 중
+            span 핵심 설정 {{regimeRules.missing_count}}개가 DB에 없어 코드 기본값으로 돌고 있습니다. 아래 '방향추세 적용 규칙'에서 확인하세요.
         div(*ngIf="dailyLog?.halt_new_buys", class="dx-alert is-danger")
             strong 일일 손실 한도 도달
             span 신규 매수를 막았습니다. 보유 종목의 청산 감시는 계속됩니다.
@@ -402,6 +405,32 @@ div(*ngIf="!loading", class="dx-page")
                             [class]="(order.status || '') === 'FILLED' ? 'text-emerald-300 border-emerald-400/30 bg-emerald-500/10' : ((order.status || '') === 'CANCELLED' ? 'text-red-300 border-red-400/30 bg-red-500/10' : 'text-amber-300 border-amber-400/30 bg-amber-500/10')") {{order.status || 'UNKNOWN'}}
                         span(class="text-slate-500") {{order.order_no}}
             div(*ngIf="!dailyLogLoading && !dailyLog", class="py-6 text-center text-[13px] text-slate-500") 일지 데이터를 불러올 수 없습니다.
+
+    details(*ngIf="regimeRules?.rules", class="dx-card dx-details", [open]="regimeRules.enabled && regimeRules.missing_count > 0")
+        summary
+            span 방향추세 적용 규칙
+                small {{!regimeRules.enabled ? '전략 꺼짐 · 켜지면 이 값으로 판단' : (regimeRules.missing_count > 0 ? '기본값 사용 ' + regimeRules.missing_count + '개' : '7개 모두 DB 설정')}}
+        div(class="dx-details-body")
+            div(class="dx-table-wrap")
+                table(class="dx-table")
+                    thead
+                        tr
+                            th 항목
+                            th 적용 값
+                            th 출처
+                            th 설정 키
+                    tbody
+                        tr(*ngFor="let rule of regimeRules.rules")
+                            td {{rule.label}}
+                            td
+                                strong {{rule.display}}
+                                small(*ngIf="rule.source === 'db'", class="dx-muted") (기본값 {{rule.default_display}})
+                            td
+                                span(*ngIf="rule.source === 'db'", class="dx-tag is-ok") DB 설정
+                                span(*ngIf="rule.source !== 'db'", class="dx-tag is-warn") 기본값 사용 중
+                            td(class="dx-muted")
+                                small {{rule.key}}
+            p(class="dx-muted", style="margin-top: 8px;") 진입 마감 {{regimeRules.end || '-'}} · DB에 없거나 비어 있는 키는 코드 기본값으로 판단합니다. 자동순환이 하루 첫 판단(또는 값이 바뀔 때) 런타임 로그에 같은 내용을 남깁니다.
 
     details(class="dx-card dx-details")
         summary
