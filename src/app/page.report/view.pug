@@ -42,6 +42,61 @@ div(*ngIf="!loading", class="dx-page rp-page")
                             b([ngClass]="pnlClass(i.realized)") {{money(i.realized, i.currency)}}
                     div(class="rp-profit-note", *ngIf="!profit(mode).complete") {{profitCaveat(mode)}}
 
+        //- 국장 방향추세 규칙 추적: 기본 규칙(전환 전) 대 10월 규칙(전환일부터), 계좌별
+        section(class="dx-card rp-regime", *ngIf="data.regime_rule as rr")
+            div(class="dx-card-head")
+                h2 국장 방향추세 규칙 추적
+                span(class="dx-tag", [class.is-ok]="rr.verdict_ready", [class.is-warn]="!rr.verdict_ready") {{rr.verdict_label}}
+                small {{shortDate(rr.switch_day)}}부터 10월 규칙 · 거래당 % = 매도·매수 금액 차이 − 왕복 비용 {{rr.cost_pct}}% · 원화는 계좌별로만
+            div(class="dx-grid-2 rp-regime-grid")
+                div(class="rp-regime-lane", *ngFor="let r of rr.lanes")
+                    h3
+                        span(class="rp-mode", [class.is-live]="r.mode === 'LIVE'") {{r.mode}}
+                        | {{modeName(r.mode)}}
+                    div(class="dx-alert is-warn", *ngIf="!r.ok")
+                        strong 조회 실패
+                        span {{r.error}}
+                    ng-container(*ngIf="r.ok")
+                        div(class="dx-table-wrap")
+                            table(class="dx-table")
+                                thead
+                                    tr
+                                        th 구간
+                                        th(class="num") 건수
+                                        th(class="num") 승률
+                                        th(class="num") 거래당
+                                        th(class="num") 합계
+                                        th(class="num") 원화
+                                tbody
+                                    tr(*ngFor="let p of r.periods")
+                                        td
+                                            strong {{p.label}}
+                                            small {{p.range}} · {{p.days}}거래일
+                                        ng-container(*ngIf="p.stats?.n")
+                                            td(class="num") {{p.stats.n}}건
+                                            td(class="num") {{p.stats.win_rate}}%
+                                            td(class="num", [ngClass]="pnlClass(p.stats.mean_pct)") {{pct(p.stats.mean_pct, 3)}}
+                                            td(class="num dx-strong", [ngClass]="pnlClass(p.stats.sum_pct)") {{pct(p.stats.sum_pct, 2)}}p
+                                            td(class="num", [ngClass]="pnlClass(p.stats.krw)") {{money(p.stats.krw, 'KRW')}}
+                                        td(*ngIf="!p.stats?.n", colspan="5", class="dx-muted") 거래 없음
+                        h4(class="rp-sub") {{data.is_today ? '오늘' : dateLabel(data.date)}} 방향추세 거래
+                        div(class="dx-muted", *ngIf="!r.today.length && !r.open.length") 이날 청산된 방향추세 거래가 없습니다.
+                        ul(class="rp-regime-trades", *ngIf="r.today.length || r.open.length")
+                            li(*ngFor="let t of r.today")
+                                strong {{t.symbol}}
+                                small {{t.name}}
+                                span(class="dx-muted") {{t.entry}}→{{t.exit}}
+                                b([ngClass]="pnlClass(t.net_pct)") {{pct(t.net_pct, 2)}}
+                                span(class="dx-wrap dx-muted rp-msg") {{t.exit_reason || '청산 사유 기록 없음'}}
+                            li(*ngFor="let o of r.open")
+                                strong {{o.symbol}}
+                                small {{o.name}}
+                                span(class="dx-muted") {{o.entry}} 진입 · {{qty(o.qty)}}주
+                                span(class="dx-tag") {{data.is_today ? '보유 중' : '청산 기록 없음'}}
+                        ul(class="rp-notes", *ngIf="r.notes?.length")
+                            li(*ngFor="let n of r.notes") {{n}}
+            p(class="dx-muted rp-legend") 뒤 구간이 {{rr.min_days}}거래일이 되기 전에는 차이를 판정하지 않습니다 · 앞뒤 구간은 시장 국면도 달라 규칙 차이만으로 읽지 않습니다 · 원화 합계는 비용 {{rr.cost_pct}}% 차감 추정치입니다
+
         //- (a) 기능별 상태
         section(class="dx-card")
             div(class="dx-card-head")
